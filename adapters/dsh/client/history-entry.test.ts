@@ -7,7 +7,7 @@
  * test at the pure classification boundary catches that without a browser.
  */
 import { describe, expect, test } from "bun:test";
-import { isHistoryEntryShape } from "./workspace.tsx";
+import { isHistoryEntryShape } from "./records.ts";
 
 describe("history entry shape", () => {
   test("a real HistoryEntry is classified as history", () => {

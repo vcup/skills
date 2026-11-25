@@ -16,6 +16,13 @@ import { isGeneratedProjection, renderPreview, type PreviewLine } from "./previe
 import { commitSummary } from "./preview-summary.ts";
 import { bindOnSuccess, isCurrent, type BoundSubmit, type PendingSubmit } from "./submit-binding.ts";
 import { sourceDescriptor, type WorkspaceChoice } from "./workspaces.ts";
+import { formatDuration, formatEpoch } from "./format.ts";
+import { isHistoryEntryShape } from "./records.ts";
+import { lessonQuery } from "./query-builder.ts";
+// Re-exported for this commit only: the four pure helpers now live in non-React modules and
+// their tests import them there, but keeping the old names visible here means nothing else
+// has to change at the same time as the move.
+export { formatDuration, formatEpoch, isHistoryEntryShape, lessonQuery };
 const outcome = (state: Snapshot): OperationOutcome | undefined => state.outcome;
 
 /**
@@ -63,17 +70,6 @@ function subjectLabel(subject: Json | undefined, t: Translate): string {
 /** A number that is an epoch-milliseconds timestamp (plausible range). */
 function epochMs(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value < 9_000_000_000_000 ? value : undefined;
-}
-
-/** Plain-string form of an absolute epoch ms, for tests and display. */
-export function formatEpoch(value: number): string {
-  return new Date(value).toLocaleString();
-}
-
-/** Plain-string form of a relative duration in ms, for tests and display. */
-export function formatDuration(value: number): string {
-  const s = Math.round(Math.max(0, value) / 1000);
-  return s < 60 ? `${s}s` : s < 3600 ? `${Math.round(s / 60)}m` : `${Math.round(s / 3600)}h`;
 }
 
 /** Human + relative time for an absolute epoch-ms timestamp, with the raw value kept as `title`. */
@@ -194,11 +190,6 @@ function Content({ value, t, onMode }: { value: Json; t: Translate; onMode?: (mo
     {mode === "preview" ? previewable ? <SafePreview content={string} generated={isGeneratedProjection(content)} /> : <p>{t("unsafePreview")}</p> : <><p className="ensemble-muted">{t("rawNotice")}</p><pre>{string ?? String(content.base64 ?? "")}</pre></>}
   </section>;
 }
-/** A committed history entry: one revision of an object's ledger. */
-export function isHistoryEntryShape(item: Fields): boolean {
-  return item.committed_revision !== undefined || item.operation_id !== undefined || (item.changed !== undefined && item.action !== undefined);
-}
-
 function HistoryEntryCard({ item, t }: { item: Fields; t: Translate }): ReactNode {
   const revision = text(item.committed_revision) ?? text(item.revision) ?? "—";
   const action = text(item.action) ?? text(item.kind) ?? t("history");
@@ -625,19 +616,6 @@ function Management({ controller, state, t, workspaces }: { controller: Workspac
     }
   })()}
   </section>;
-}
-/** Build the `lessons` query from the form inputs. `task_context` is always present with
- *  all three fields, because the backend treats an empty context as "unknown applicability"
- *  — never omitted, never a fabricated match. */
-export function lessonQuery(input: { task: string; search: string; domain: string; status: string }): Extract<Query, { kind: "lessons" }> {
-  const task_types = input.task.split(",").map(x => x.trim()).filter(Boolean);
-  return {
-    kind: "lessons",
-    task_context: { task_types, interface_versions: [], required_capabilities: [] },
-    status: input.status as "supported" | "proposed" | "contested" | "retired",
-    ...(input.search ? { text: input.search } : {}),
-    ...(input.domain ? { domain_id: input.domain } : {}),
-  };
 }
 
 function QueryView({ controller, state, t }: { controller: WorkspaceActions; state: Snapshot; t: Translate }): ReactNode {

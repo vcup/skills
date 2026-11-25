@@ -4,7 +4,7 @@
  * 15-minute lifetime) as a 1970 date, which is the exact bug this pins.
  */
 import { describe, expect, test } from "bun:test";
-import { formatEpoch, formatDuration } from "./workspace.tsx";
+import { formatEpoch, formatDuration } from "./format.ts";
 
 describe("time formatting", () => {
   test("an absolute epoch timestamp renders a date, not a raw ms", () => {
