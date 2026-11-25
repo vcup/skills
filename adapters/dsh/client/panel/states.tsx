@@ -12,7 +12,7 @@
  */
 import type { ReactNode } from "react";
 import type { Translate } from "../locales.ts";
-import type { SessionProject } from "../session-project.ts";
+import type { SessionProject, UnsupportedReason } from "../session-project.ts";
 import type { WorkspaceRow } from "../session-project.ts";
 import { Button, EmptyState } from "../ui/primitives.tsx";
 
@@ -96,17 +96,20 @@ export function UnboundState({ t, owner, actions }: { readonly t: Translate; rea
 }
 
 /**
- * The Host cannot say which project belongs to the workspace.
+ * This Host cannot say which project belongs to the workspace — and *why* it cannot.
  *
- * This is the *honest* gap the host-side catalogue widening closes: an older Host sends no
- * binding descriptor, so "unbound" cannot be proven and no id may be guessed. Recovery is a
- * catalogue re-read (a newer Host appears without a reload), and the sentence says why.
- * @param props - translator and actions.
+ * One card, four causes, and the cause is not decoration: "a project has several active
+ * bindings and the wire does not say which" (`unattributable-candidate`) calls for an owner to
+ * look at that project, while `host-cannot-say` calls for a newer Host. The reason rides on the
+ * card as `data-reason` so it is inspectable without a build that renders extra copy, and the
+ * sentence the shell has for the common cause (`stateUnsupportedBody`) is what a reader sees.
+ * Recovery is a catalogue re-read: a newer Host, or an owner's rebind, appears without a reload.
+ * @param props - translator, the cause, and actions.
  * @returns the pane body.
  */
-export function UnsupportedState({ t, actions }: { readonly t: Translate; readonly actions: StateActions }): ReactNode {
+export function UnsupportedState({ t, reason, actions }: { readonly t: Translate; readonly reason: UnsupportedReason; readonly actions: StateActions }): ReactNode {
   return (
-    <div className="ens-shell-state">
+    <div className="ens-shell-state" data-reason={reason}>
       <div className="ens-shell-card">
         <h2>{t("stateUnsupportedTitle")}</h2>
         <p>{t("stateUnsupportedBody")}</p>
@@ -242,7 +245,7 @@ export function StateBody(props: StateBodyProps): ReactNode | undefined {
     case "unbound": return bootstrap
       ? <BootstrapState t={t} workspace={workspace} ownerSurface={ownerSurface} />
       : <UnboundState t={t} owner={owner} actions={actions} />;
-    case "unsupported": return <UnsupportedState t={t} actions={actions} />;
+    case "unsupported": return <UnsupportedState t={t} reason={project.reason} actions={actions} />;
     case "ambiguous": return <AmbiguousState t={t} projectIds={project.projectIds} selected={selected} actions={actions} />;
     case "bound": return undefined;
   }

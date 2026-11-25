@@ -23,7 +23,7 @@
  *
  * @module adapters/dsh/client/workspace
  */
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { HostObservable, InjectFace, PropsLocale, PropsRuntime } from "@deepseek-ai/dsh-client-ui-slots";
 // Declares `conversation.view` in SlotMap (with its session-scope standard props) for this
 // program. Type-only on purpose: the packer's runtime `external` list has no such module, so a
@@ -36,13 +36,13 @@ import type { OperationOutcome, Snapshot, View, WorkspaceController } from "./co
 import type { ProjectCard } from "./protocol.ts";
 import type { EnvironmentActions } from "./environment.tsx";
 import type { Translate } from "./locales.ts";
-import { resolveSessionProject, workspaceOfSession, type SessionProject, type WorkspaceRow, type WorkspaceSnapshot } from "./session-project.ts";
+import { resolveSessionProject, retainChoice, workspaceOfSession, type ProjectCatalogue, type SessionProject, type WorkspaceRow, type WorkspaceSnapshot } from "./session-project.ts";
 import type { WorkspaceChoice } from "./workspaces.ts";
 import type { PaneSessions, RegistrySnapshot } from "./panel/session-source.ts";
 import { ensureEnsembleStyle } from "./panel/style.ts";
 import { paneBanners } from "./panel/banners.tsx";
 import { StateBody, paneState, type StateActions } from "./panel/states.tsx";
-import { Badge, Button, EmptyState, Mono, SegmentedControl, Sheet, Skeleton } from "./ui/primitives.tsx";
+import { Badge, Banner, Button, EmptyState, Mono, SegmentedControl, Sheet, Skeleton } from "./ui/primitives.tsx";
 import { renderPreview, type PreviewLine } from "./preview.ts";
 
 /** The last settled outcome, or undefined. Exported because page views render it. */
@@ -166,21 +166,61 @@ export function Workspace({ sessionId, controller, useWorkspace, useRegistry, re
   const [segment, setSegment] = useState<Segment>("work");
   const [ownerOpen, setOwnerOpen] = useState(false);
   const [explain, setExplain] = useState(false);
-  const [choice, setChoice] = useState<string | undefined>(undefined);
+  // Two different things, deliberately not one: `pick` is the radio selection inside the
+  // ambiguous picker (defaulted to the first candidate so the control is never dead on arrival),
+  // while `chosen` is the user's *answer*. Only `chosen` is fed to the derivation — defaulting a
+  // candidate into that input would silently bind a project the user never picked.
+  const [pick, setPick] = useState<string | undefined>(undefined);
+  const [chosen, setChosen] = useState<string | undefined>(undefined);
   const [bootstrap, setBootstrap] = useState(false);
 
   // The registry rows are the only trusted membership fact (`sessionIds`), never a path.
   const rows: WorkspaceSnapshot = useMemo(() => ({ items: registry.items }), [registry]);
-  const project: SessionProject = resolveProject({ sessionId, workspaces: rows, catalogue: { projects: state.projects } });
   const workspace: WorkspaceRow | undefined = workspaceOfSession(sessionId, rows);
 
-  // A catalogue read that has never succeeded cannot support "unbound"/"unsupported"/
-  // "ambiguous": `owner` is published only by a successful read, and every clear (disconnect,
-  // denial, refusal) drops it. In that window the pane says it is still reading instead of
-  // asserting a fact it does not have.
+  // A catalogue read that has never succeeded is not a statement about which project this is.
+  // `owner` is published only by a successful read, and every clear (disconnect, denial,
+  // refusal, unload) drops it together with `projects` — so an empty `projects` here means "this
+  // pane cannot read right now", never "the Host says there is none". Passing the catalogue as
+  // absent keeps that distinction explicit: the resolver answers `unsupported`/`no-catalogue`
+  // and this shell keeps rendering the last profile the Host *did* derive (below), instead of
+  // relabelling a bound session "unbound" underneath an unreachable banner.
   const catalogueRead = state.owner !== undefined;
-  const pendingRead = !catalogueRead && project.kind !== "no-session" && project.kind !== "no-workspace";
-  const busy = pendingRead || (state.connected && state.status === "loading" && state.projects.length === 0);
+  const catalogue: ProjectCatalogue = catalogueRead ? { projects: state.projects } : {};
+
+  // The derivation, re-run on every render (never cached), then the user's answer layered on
+  // top of it. Both calls are pure and cheap; the first is the state the answer is validated
+  // against, the second is what the pane renders.
+  const derived: SessionProject = resolveProject({ sessionId, workspaces: rows, catalogue });
+
+  // Keep the last profile this identity derived *from a catalogue*. Rule: a catalogue that was
+  // never read says nothing (finding 5), so the pane must not downgrade a bound session to
+  // "unbound"/"not derivable" in any window where the read is missing — a dropped connection, or
+  // a refusal that cleared it — because in both the identity the Host last stated is still the
+  // best available answer, and the banner says why the read is missing. The rule is deliberately
+  // uniform: one "no catalogue" branch instead of a per-status table a future status could miss.
+  // Only catalogue-backed verdicts are remembered: `unsupported` is the absence of an answer, and
+  // an identity without a workspace has nothing to remember.
+  const identity = `${sessionId ?? ""}\u0000${workspace?.workspaceId ?? ""}`;
+  // Written during render on purpose: the value is a pure function of (identity, catalogue) and
+  // the write is idempotent, so a double render (StrictMode) stores the same thing twice. An
+  // effect would retain one render too late — exactly the frame a disconnect paints.
+  const remembered = useRef<{ readonly identity: string; readonly project: SessionProject } | undefined>(undefined);
+  const noCatalogue = derived.kind === "unsupported" && derived.reason === "no-catalogue";
+  if (!noCatalogue && derived.kind !== "unsupported") remembered.current = { identity, project: derived };
+  const retained = noCatalogue && remembered.current?.identity === identity ? remembered.current.project : undefined;
+  const project: SessionProject = retained ?? resolveProject({ sessionId, workspaces: rows, catalogue, chosen: retainChoice(derived, chosen) });
+
+  // A choice answers one ambiguous state, and only while that state still exists. When the ids
+  // move, the verdict changes, or the catalogue goes away, the answer is cleared — the resolver
+  // already ignores a stale id, and this keeps the component state from resurrecting it later.
+  // Keyed by the *identity* as well, because one occurrence can be repointed at another session
+  // (the gate does exactly that): an answer given for one session's ambiguity must not pre-answer
+  // another's, even when both name the same pair of projects.
+  const derivedKey = `${identity}\u0000${derived.kind === "ambiguous" ? `ambiguous:${derived.projectIds.join("\u0000")}` : derived.kind}`;
+  useEffect(() => { setChosen(current => retainChoice(derived, current)); }, [derivedKey]);
+
+  const pendingRead = retained === undefined && (noCatalogue || (state.connected && state.status === "loading" && state.projects.length === 0));
   const boundId = project.kind === "bound" ? project.projectId : undefined;
 
   // Select the derived project once the catalogue actually offers it. Re-selecting an identical
@@ -192,13 +232,12 @@ export function Workspace({ sessionId, controller, useWorkspace, useRegistry, re
     controller.select(boundId);
   }, [boundId, offered, state.connected, selectedId, controller]);
 
-  // The ambiguous case is a choice between existing projects; default to the first so the
-  // primary control is not dead on arrival, and let the arrow keys move it.
-  const ambiguousIds = project.kind === "ambiguous" ? project.projectIds : undefined;
+  // The picker's radio selection, defaulted to the first candidate and movable with the arrows.
+  const ambiguousIds = derived.kind === "ambiguous" ? derived.projectIds : undefined;
   const ambiguousKey = ambiguousIds === undefined ? "" : ambiguousIds.join("\u0000");
   useEffect(() => {
-    if (ambiguousIds === undefined) { setChoice(undefined); return; }
-    setChoice(current => current !== undefined && ambiguousIds.includes(current) ? current : ambiguousIds[0]);
+    if (ambiguousIds === undefined) { setPick(undefined); return; }
+    setPick(current => current !== undefined && ambiguousIds.includes(current) ? current : ambiguousIds[0]);
   }, [ambiguousKey]);
 
   // Leaving a profile must not leave its one-shot surface open.
@@ -209,7 +248,9 @@ export function Workspace({ sessionId, controller, useWorkspace, useRegistry, re
     refresh: () => { controller.refreshProjects(); },
     bootstrap: () => { setBootstrap(true); },
     howItStarts: () => { setExplain(true); },
-    choose: id => { controller.select(id); setChoice(id); },
+    // Recording the answer is what turns the ambiguous verdict into a bound profile; selecting
+    // is the (separate, and possibly still impossible) client-side adoption of that project.
+    choose: id => { setChosen(id); controller.select(id); },
   }), [controller]);
 
   const banners = paneBanners(state, t, {
@@ -217,7 +258,23 @@ export function Workspace({ sessionId, controller, useWorkspace, useRegistry, re
     receipt: () => { void controller.receipt(); },
     continued: () => { if (state.query !== undefined) void controller.read(state.query, true); },
     refreshAccess: () => { controller.refreshProjects(); },
-  });
+  }).filter(banner => banner.id !== "unreachable");
+
+  // The unreachable banner is built here rather than in `panel/banners.tsx` so its recovery can
+  // be honest for the one state it describes: while the connection is down, *every* read refuses
+  // (`refreshProjects` early-returns on `!connected`), so an enabled "Retry now" was a control
+  // that could not do anything. The connection subscription is the real recovery — it re-reads
+  // the catalogue when the link returns — so the button is disabled with that as its reason.
+  const unreachable = state.connected ? undefined : (
+    <Banner
+      key="unreachable"
+      severity="danger"
+      title={t("stateUnreachableTitle")}
+      action={<Button variant="primary" size="sm" disabled disabledReason={t("retryWhileDisconnected")}>{t("retryNow")}</Button>}
+    >
+      {t("disconnected")}
+    </Banner>
+  );
 
   const navigate = (next: string): void => {
     if (!SEGMENTS.includes(next as Segment)) return;
@@ -228,6 +285,7 @@ export function Workspace({ sessionId, controller, useWorkspace, useRegistry, re
 
   // One props object for the owner surface, shared by the sheet and the bootstrap card, so the
   // two entries can never drift apart. `openSegment` is the same call the segment row makes.
+  // `projectId` is the *effective* profile's id, so a chosen project reaches the owner forms too.
   const ownerProps: SegmentViewProps = { segment, t, state, controller, useWorkspace, projectId: boundId ?? "", openSegment: navigate };
   const OwnerSurface = ownerSurface;
   const ownerNode = OwnerSurface === undefined ? undefined : <OwnerSurface {...ownerProps} />;
@@ -241,6 +299,7 @@ export function Workspace({ sessionId, controller, useWorkspace, useRegistry, re
   const View = views?.[segment];
   const hasState = paneState(project) !== undefined;
   const split = !hasState && View !== undefined;
+  const bannerIds = [...(unreachable === undefined ? [] : ["unreachable"]), ...banners.map(banner => banner.id)];
 
   const stateAttributes = {
     // The Client's own facts, published for the same reason the previous render layer did: from
@@ -248,10 +307,16 @@ export function Workspace({ sessionId, controller, useWorkspace, useRegistry, re
     "data-connection": state.connected ? "connected" : "disconnected",
     "data-status": pendingRead ? "loading" : state.status,
     "data-watching": state.watching ? "yes" : "no",
-    "data-selected": selectedId ?? "",
+    // The profile the pane is *rendering*: the controller's selection when it has one, otherwise
+    // the derived id — so a chosen project is visible here before (or without) the controller
+    // adopting it, and never silently disagrees with `data-profile`.
+    "data-selected": selectedId ?? boundId ?? "",
     "data-epoch": state.selected?.authorization_epoch ?? "",
     "data-view": segment,
-    "data-profile": busy ? "pending" : project.kind,
+    "data-profile": pendingRead ? "pending" : project.kind,
+    "data-profile-source": retained === undefined ? "current" : "retained",
+    "data-project": boundId ?? "",
+    "data-reason": project.kind === "unsupported" ? project.reason : "",
   };
 
   const completeness = state.page?.completeness;
@@ -280,15 +345,16 @@ export function Workspace({ sessionId, controller, useWorkspace, useRegistry, re
             onChange={navigate}
           />
         </div>
-        <div className="ens-shell-banners" data-banners={banners.map(banner => banner.id).join(" ")}>
+        <div className="ens-shell-banners" data-banners={bannerIds.join(" ")}>
+          {unreachable}
           {banners.map(banner => banner.node)}
         </div>
         <div className="ens-shell-body" data-body={split ? "split" : "single"}>
           {hasState ? (
-            <StateBody project={project} t={t} actions={actions} owner={catalogueRead} workspace={workspace} ownerSurface={ownerNode} explain={explain} selected={choice} bootstrap={bootstrap} />
+            <StateBody project={project} t={t} actions={actions} owner={catalogueRead} workspace={workspace} ownerSurface={ownerNode} explain={explain} selected={pick} bootstrap={bootstrap} />
           ) : View !== undefined && boundId !== undefined ? (
             <View segment={segment} t={t} state={state} controller={controller} useWorkspace={useWorkspace} projectId={boundId} openSegment={navigate} />
-          ) : busy ? (
+          ) : pendingRead ? (
             <div className="ens-shell-state" role="status">
               <Skeleton rows={4} label={t("statePending")} />
             </div>
