@@ -10,7 +10,7 @@
  * @module adapters/dsh/client/protocol.test
  */
 import { describe, expect, test } from "bun:test";
-import { ClientFailure, decodeOwner, decodeDeployment, deploymentSourceWorld, locationWorld, decodeGrantSubjects, grantSubjects, decodeReplicaHandles, decodeReplicas, decodeHandles } from "./protocol.ts";
+import { ClientFailure, decodeOwner, decodeDeployment, deploymentSourceWorld, locationWorld, decodeGrantSubjects, grantSubjects, decodeReplicaHandles, decodeReplicas, decodeHandles, decodeBindingDescriptor, decodeProjects, joinWorkspace, type ProjectCard } from "./protocol.ts";
 
 /** A complete owner answer, with the subject this file varies. */
 const answer = (current_owner: unknown) => ({
@@ -26,6 +26,26 @@ const answer = (current_owner: unknown) => ({
 });
 
 const SUBJECT = { kind: "owner", ownerId: "owner-1", hostAuthorityId: "host-1" } as const;
+
+/** A complete catalogue row, with the active-binding descriptor under test. */
+const row = (binding?: unknown) => ({
+  project_id: "project-a",
+  title: "Cache consistency",
+  read_revision: "a".repeat(40),
+  authorization_epoch: 3,
+  capabilities: ["read", "write"],
+  ...(binding === undefined ? {} : { binding }),
+});
+
+/** The descriptor a bound project publishes: two ids and the active claim. */
+const DESCRIPTOR = {
+  native_workspace_ref: "workspace-1",
+  canonical_address: "/home/user/projects/vcup-skills",
+  active: true as const,
+};
+
+/** Decode one row through the real `projects` answer shape. */
+const decode = (value: unknown): readonly ProjectCard[] => decodeProjects({ ok: true, value: { projects: [value] } });
 
 describe("current_owner", () => {
   test("a well-formed owner subject is decoded exactly", () => {
@@ -641,5 +661,197 @@ describe("backup_handles", () => {
     expect(typeof owner.backup_handles?.[0]).toBe("string");
     // An object entry is refused precisely because it could carry extra location data.
     expect(() => decodeHandles([{ handle: "location_b1", path: "/home/user/backups" }])).toThrow(ClientFailure);
+  });
+});
+
+/**
+ * The catalogue row a browser needs to join "this Session's Workspace" to "this project".
+ *
+ * The gap this file pins: the owner catalogue carried only `binding_id`, which proves a
+ * project *has* a binding but never says which native Workspace it maps to. A conversation tab
+ * learns its Session's Workspace from the workspace registry (by `sessionIds`) and needs one
+ * more fact to reach a project — the binding's `nativeWorkspaceRef`/`canonicalAddress`. That
+ * fact now rides on each catalogue row as a closed, absent-tolerant `binding` descriptor.
+ *
+ * Three shapes are tested, and they are deliberately distinct:
+ *
+ * - **present and well-formed** → decodes to exactly three fields, matched byte-for-byte
+ *   against a workspace row (no normalisation, because the Host compares a realpath).
+ * - **absent** → the key is *not on the decoded object at all*. Not `undefined`, not `null`:
+ *   `'binding' in row === false` is what lets a Client render an explicit `unsupported` state
+ *   for an older Host instead of confusing "cannot say" with "says there is none".
+ * - **present and malformed** → refused loudly. A descriptor is the only thing that decides
+ *   which project a tab shows, so a repaired one would silently show the wrong archive.
+ *
+ * @module adapters/dsh/client/binding-descriptor.test
+ */
+describe("the active-binding descriptor on an owner catalogue row", () => {
+  test("a bound row decodes to the exact three facts a session join needs", () => {
+    const [card] = decode(row(DESCRIPTOR));
+    expect(card?.binding).toEqual(DESCRIPTOR);
+    // Exactly three keys: the descriptor states the claim, not the binding record. A
+    // `worldIdentity`/`nativeSessionRef`/`baseline` leak would widen the projection for a
+    // reader that has no use for mapping internals.
+    expect(Object.keys(card!.binding!).sort()).toEqual(["active", "canonical_address", "native_workspace_ref"]);
+  });
+
+  test("the join is an exact match against a workspace row, with no normalisation", () => {
+    // This is the derivation the tab runs: `workspaceOfSession(sessionId)` gives a
+    // `WorkspaceView { workshopId, path }`, and the project is the row whose descriptor names
+    // both. Proven here as the plain predicate the client will use.
+    const workspace = { workspaceId: "workspace-1", path: "/home/user/projects/vcup-skills" };
+    const cards = decodeProjects({
+      ok: true,
+      value: { projects: [row(DESCRIPTOR), { ...row(DESCRIPTOR), project_id: "project-other", binding: { ...DESCRIPTOR, native_workspace_ref: "workspace-2" } }] },
+    });
+    const matches = cards.filter(card => card.binding?.native_workspace_ref === workspace.workspaceId
+      && card.binding?.canonical_address === workspace.path);
+    expect(matches.map(card => card.project_id)).toEqual(["project-a"]);
+    // A trailing slash must not match: the Host compares a canonical realpath, so a client
+    // that trimmed or joined one would select a project the Host would not.
+    const trimmed = decode(row({ ...DESCRIPTOR, canonical_address: "/home/user/projects/vcup-skills/" }))[0]!;
+    expect(trimmed.binding?.canonical_address).toBe("/home/user/projects/vcup-skills/");
+    expect(trimmed.binding?.canonical_address).not.toBe(workspace.path);
+  });
+
+  test("a row from an older Host decodes with the key absent, not undefined or null", () => {
+    // Absence is a first-class case: the client renders an explicit `unsupported` state for a
+    // Host that cannot say which workspace a project is bound to. `'binding' in card` is the
+    // discriminator, so it must be genuinely missing rather than present-but-empty.
+    const [card] = decode(row());
+    expect("binding" in card!).toBe(false);
+    expect(card?.binding).toBeUndefined();
+    // The rest of the row is untouched: absence never degrades the fields that already existed.
+    expect(card).toEqual({
+      project_id: "project-a", title: "Cache consistency", read_revision: "a".repeat(40),
+      authorization_epoch: 3, capabilities: ["read", "write"], paused: false,
+    });
+    // `binding_id` is still carried and still means exactly what it meant. This change is
+    // additive: no existing field's meaning moves.
+    const [legacy] = decode({ ...row(), binding_id: "binding-1" });
+    expect(legacy?.binding_id).toBe("binding-1");
+    expect("binding" in legacy!).toBe(false);
+  });
+
+  test("an explicit null is treated as absent, so a JSON round-trip cannot break the decode", () => {
+    // A Host that serialised an empty descriptor as `null` is still an older/limited Host, and
+    // the honest reading is "cannot say". This must never become a decode error.
+    const [card] = decode(row(null));
+    expect("binding" in card!).toBe(false);
+  });
+
+  test("one row's malformed descriptor refuses the whole catalogue rather than coercing it", () => {
+    // Coercion is the danger: a descriptor with an empty workspace ref, or `active: false`,
+    // would still *look* joinable. Refusing the response is the only reading that cannot show
+    // the wrong project.
+    const malformed: unknown[] = [
+      { ...DESCRIPTOR, native_workspace_ref: "" },
+      { ...DESCRIPTOR, native_workspace_ref: 7 },
+      { native_workspace_ref: "workspace-1", canonical_address: "/x" },
+      { ...DESCRIPTOR, canonical_address: "" },
+      { ...DESCRIPTOR, canonical_address: null },
+      // `active: false` is not a "not bound" signal — the Host omits the descriptor instead.
+      { ...DESCRIPTOR, active: false },
+      { ...DESCRIPTOR, active: "true" },
+      // Closed: Host-internal mapping fields are not part of the published claim.
+      { ...DESCRIPTOR, worldIdentity: "host" },
+      { ...DESCRIPTOR, nativeSessionRef: "session-1" },
+      // A URL is not an address the Host would compare; neither is a bare label.
+      "workspace-1",
+      [],
+      42,
+    ];
+    for (const binding of malformed) {
+      expect(() => decode(row(binding)), JSON.stringify(binding)).toThrow(ClientFailure);
+    }
+  });
+
+  test("the descriptor decoder is closed on its own, so it cannot be reused loosely", () => {
+    expect(decodeBindingDescriptor(DESCRIPTOR)).toEqual(DESCRIPTOR);
+    expect(() => decodeBindingDescriptor({ ...DESCRIPTOR, baseline: "tree" })).toThrow(ClientFailure);
+    expect(() => decodeBindingDescriptor(null)).toThrow(ClientFailure);
+  });
+
+  test("the owner context decodes a catalogue whose rows differ in what they can say", () => {
+    // The real coexistence case: one bound project (this Host publishes descriptors) beside an
+    // unbound one (no single active binding, so the Host omits the field). Both must decode.
+    const owner = decodeOwner({
+      ok: true,
+      value: {
+        capabilities: ["initialize"], root_handles: ["default"], source_handles: [], destination_handles: [],
+        current_owner: { kind: "owner", ownerId: "owner-1", hostAuthorityId: "host-1" },
+        projects: [row(DESCRIPTOR), { ...row(), project_id: "project-unbound", title: "Rebuilt" }],
+      },
+    });
+    expect(owner.projects.map(project => [project.project_id, "binding" in project])).toEqual([
+      ["project-a", true],
+      ["project-unbound", false],
+    ]);
+  });
+});
+
+/**
+ * What "the same workspace" means, pinned to the Host's own resolution rule.
+ *
+ * `store.resolve` matches on `nativeWorkspaceRef` (and `worldIdentity`, which the wire does
+ * not carry); `canonicalAddress` is not a join key there. These tests exist so the client
+ * cannot quietly disagree with the Host by disambiguating on the path — a disagreement that
+ * would show a project the archive then refuses to serve.
+ */
+describe("joinWorkspace: which project is this Session's workspace", () => {
+  const workspace = { workspaceId: "workspace-1", path: "/home/user/projects/vcup-skills" };
+  const bound = (id: string, overrides: Record<string, unknown> = {}) => ({ ...row({ ...DESCRIPTOR, ...overrides }), project_id: id });
+
+  test("one project on this workspace joins, and its descriptor is returned with it", () => {
+    const projects = decodeProjects({ ok: true, value: { projects: [bound("project-a")] } });
+    const join = joinWorkspace(workspace, projects);
+    expect(join.kind).toBe("bound");
+    if (join.kind !== "bound") return;
+    expect(join.project.project_id).toBe("project-a");
+    expect(join.binding).toEqual(DESCRIPTOR);
+  });
+
+  test("two projects on one native reference are ambiguous even when only one matches the path", () => {
+    // The decision under test, and it is the Host's: `store.resolve` matches on
+    // `nativeWorkspaceRef`, so this state is `binding_ambiguous` there. A client that picked
+    // the path-matching row would disagree with the Host and render a project whose reads then
+    // fail. So the same reference on two rows is ambiguity, full stop.
+    const projects = decodeProjects({
+      ok: true,
+      value: { projects: [bound("project-a"), bound("project-b", { canonical_address: "/home/user/other" })] },
+    });
+    const join = joinWorkspace(workspace, projects);
+    expect(join.kind).toBe("ambiguous");
+    if (join.kind !== "ambiguous") return;
+    expect(join.projects.map(project => project.project_id).sort()).toEqual(["project-a", "project-b"]);
+    // The corroborating path is NOT what decided it: the path-matching row is in the list too.
+    expect(join.projects.some(project => project.binding?.canonical_address === workspace.path)).toBe(true);
+  });
+
+  test("a project on a different native reference is not this Session's project", () => {
+    const projects = decodeProjects({ ok: true, value: { projects: [bound("project-other", { native_workspace_ref: "workspace-2" })] } });
+    expect(joinWorkspace(workspace, projects)).toEqual({ kind: "unbound" });
+  });
+
+  test("a matching path with a different reference does not join: the ref is the identity", () => {
+    // The trap this forbids: `canonical_address` alone is never enough, because a path join is
+    // exactly what `recon-session` §1c proves unsafe (the Host validates membership by
+    // sessionIds, not by cwd).
+    const projects = decodeProjects({ ok: true, value: { projects: [bound("project-a", { native_workspace_ref: "workspace-9" })] } });
+    expect(joinWorkspace(workspace, projects)).toEqual({ kind: "unbound" });
+  });
+
+  test("one unreadable row makes the whole join unsupported rather than unbound", () => {
+    // A partially-capable catalogue could hold the real binding in the row that cannot speak,
+    // so "unbound" would be a claim this Client cannot support.
+    const projects = decodeProjects({ ok: true, value: { projects: [bound("project-a"), { ...row(), project_id: "project-old" }] } });
+    expect(joinWorkspace(workspace, projects)).toEqual({ kind: "unsupported" });
+  });
+
+  test("no workspace is its own state, distinct from unbound", () => {
+    const projects = decodeProjects({ ok: true, value: { projects: [bound("project-a")] } });
+    expect(joinWorkspace(undefined, projects)).toEqual({ kind: "no_workspace" });
+    // An empty catalogue on a real workspace is "nothing is bound here", not "cannot say".
+    expect(joinWorkspace(workspace, [])).toEqual({ kind: "unbound" });
   });
 });

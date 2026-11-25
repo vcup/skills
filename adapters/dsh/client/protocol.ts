@@ -1,8 +1,8 @@
 /** Browser projection of the owner Remote. No Host paths, actors or credentials are inferred here. */
 export type Json = null | boolean | number | string | Json[] | { readonly [key: string]: Json };
 export type Fields = Readonly<Record<string, Json>>;
-import type { ProjectSummary, Query, AdminEnvelope, OwnerContext, DeploymentContext, GrantSubjectCandidate, ReplicaCapability, ConfiguredReplica, ActorIdentity } from "../../../modules/ensemble/contracts.ts";
-export type { Query, DeploymentContext, GrantSubjectCandidate, ReplicaCapability, ConfiguredReplica };
+import type { ProjectSummary, ProjectBindingDescriptor, Query, AdminEnvelope, OwnerContext, DeploymentContext, GrantSubjectCandidate, ReplicaCapability, ConfiguredReplica, ActorIdentity } from "../../../modules/ensemble/contracts.ts";
+export type { Query, DeploymentContext, GrantSubjectCandidate, ReplicaCapability, ConfiguredReplica, ProjectBindingDescriptor };
 export type OwnerRequest = AdminEnvelope;
 export type { OwnerContext };
 export interface ProjectCard extends ProjectSummary { readonly paused?: boolean; }
@@ -67,6 +67,53 @@ export function unwrap(value: unknown): Record<string, unknown> {
   if (value.ok === true && "value" in value) return unwrap(value.value);
   return value;
 }
+/**
+ * Decode one project row's active-binding descriptor, closed.
+ *
+ * This is the field that makes the session join answerable at all: with it, a Client that
+ * already knows its Session's `WorkspaceView` (by `sessionIds`) can test
+ * `native_workspace_ref === workspace.workspaceId` and `canonical_address === workspace.path`
+ * instead of guessing from a title or a path it was never given.
+ *
+ * The rules, each of which would otherwise become a wrong project in a tab:
+ *
+ * 1. **Exactly three keys.** A descriptor is a claim about one binding, not a copy of the
+ *    binding record. An extra key — `worldIdentity`, `nativeSessionRef`, `baseline` — means
+ *    the two sides disagree about how much Host-internal mapping is published, and the
+ *    Client cannot guess which reading the Host will stand behind.
+ * 2. **Both identifiers non-empty strings.** A descriptor missing either cannot be matched
+ *    against a workspace, so accepting it would produce a row that looks joinable and never
+ *    joins. Refuse the row instead of repairing it.
+ * 3. **`active` must be the literal `true`.** The Host omits the whole descriptor when no
+ *    *single* binding is active, so a present descriptor already asserts "active". Accepting
+ *    `false` would create a fourth state — a descriptor that describes a binding the Host
+ *    just said does not map anything — and would tempt a caller to attribute the project
+ *    anyway. Absence, not `false`, is how "not bound" is said.
+ * 4. No trimming or normalisation. These are opaque host-scoped identifiers and a realpath
+ *    address that the Host compares byte-for-byte; "normalising" one would make it match
+ *    nothing.
+ *
+ * **Known limitation, stated rather than implied: this decode cannot check who issued
+ * `native_workspace_ref`.** The wire carries no host or authority claim beside the id, so a
+ * workspace id minted by a different Host is indistinguishable here from this Host's own.
+ * The descriptor is trustworthy only because it arrived over this Host's authenticated owner
+ * Remote — a property of the transport, not of this function — and inventing a check the
+ * payload cannot support would be worse than saying so. `worldIdentity` is deliberately
+ * absent from the projection, so this decoder neither sees nor compares execution worlds;
+ * see `joinWorkspace` for what that costs the join.
+ * @param value - the `binding` field of one catalogue row.
+ * @returns the decoded descriptor.
+ */
+export function decodeBindingDescriptor(value: unknown): ProjectBindingDescriptor {
+  if (!record(value)) return invalid();
+  for (const key of Object.keys(value)) if (!["native_workspace_ref", "canonical_address", "active"].includes(key)) return invalid();
+  const nativeWorkspaceRef = text(value.native_workspace_ref), canonicalAddress = text(value.canonical_address);
+  if (nativeWorkspaceRef === undefined || nativeWorkspaceRef === "") return invalid();
+  if (canonicalAddress === undefined || canonicalAddress === "") return invalid();
+  if (value.active !== true) return invalid();
+  return { native_workspace_ref: nativeWorkspaceRef, canonical_address: canonicalAddress, active: true };
+}
+
 export function decodeProjects(response: unknown): readonly ProjectCard[] {
   const value = unwrap(response);
   if (!Array.isArray(value.projects) || value.projects.length > 1000) return invalid();
@@ -76,11 +123,95 @@ export function decodeProjects(response: unknown): readonly ProjectCard[] {
       || typeof item.title !== "string" || typeof item.read_revision !== "string" || !item.read_revision
       || !Number.isSafeInteger(item.authorization_epoch) || Number(item.authorization_epoch) < 0
       || !Array.isArray(item.capabilities) || !item.capabilities.every(cap => typeof cap === "string")) return invalid();
+    // `binding_id` has been on the wire since the catalogue existed, but this decoder dropped it,
+    // so no browser could ever see it although every row carried it. A row that cannot be
+    // attributed is useless for the session join, so it is carried through — validated closed
+    // when present, and left **off** the decoded object when absent, exactly like `binding`.
+    // Absence is normal: an unbound project has no active binding to name.
+    if (item.binding_id !== undefined && (typeof item.binding_id !== "string" || item.binding_id === "")) return invalid();
     seen.add(item.project_id);
     return { project_id: item.project_id, title: item.title, read_revision: item.read_revision,
-      authorization_epoch: Number(item.authorization_epoch), capabilities: [...item.capabilities], paused: item.paused === true };
+      authorization_epoch: Number(item.authorization_epoch), capabilities: [...item.capabilities], paused: item.paused === true,
+      ...(item.binding_id === undefined ? {} : { binding_id: item.binding_id }),
+      // Same compatibility rule as `deployment`/`handles` on the owner context: absent is a
+      // supported state (an older Host that never published a binding descriptor), and the
+      // key is then left **off** the decoded object rather than set to `undefined` or `null`.
+      // The three states are different facts the tab must render differently, and collapsing
+      // them would be the bug:
+      //   - key absent          → this Host cannot say; show `unsupported`, never guess.
+      //   - descriptor present  → this project is bound to that workspace; join on it.
+      //   - (no third state)    → "no single active binding" is also absence, by the Host's
+      //                           own rule, because a second one would be `binding_ambiguous`.
+      //
+      // The asymmetry is deliberate: **absent** is the ordinary state of an older Host or an
+      // unbound project and never fails; **malformed** fails the whole row, and therefore the
+      // catalogue, because it means this Host is corrupt rather than old. Downgrading corrupt
+      // to absent would hide a real Host fault behind an "older Host" message, and repairing
+      // the row here would point a tab at a project this Host never named.
+      // Absence must never *fail* the decode: `binding_id`-era Hosts are still readable, and
+      // the whole catalogue (every other project, every other read) has to survive.
+      ...(item.binding === undefined || item.binding === null ? {} : { binding: decodeBindingDescriptor(item.binding) }) };
   });
 }
+/**
+ * The workspace facts the join needs, as the native registry reports them.
+ *
+ * Structural rather than an import: this module is dependency-free browser code, and the
+ * registry's `WorkspaceView` arrives from another plugin's service.
+ */
+export interface JoinWorkspace {
+  readonly workspaceId: string;
+  readonly path: string;
+}
+/**
+ * The catalogue row bound to a Session's Workspace, or the reason the join cannot name one.
+ *
+ * **What counts as "the same workspace", decided from the Host's own rule rather than
+ * invented here.** `store.resolve` matches a binding on
+ * `worldIdentity === workspace.worldIdentity && nativeWorkspaceRef === workspace.nativeWorkspaceRef`
+ * — the native workspace reference is the *identity*; `canonicalAddress` is never a join key
+ * there. So this joins on `native_workspace_ref` alone and returns `ambiguous` when more than
+ * one project names that reference, **even if only one of them also matches the path**.
+ * Disambiguating by `canonical_address` would answer a question the Host refuses to answer:
+ * it would report `binding_ambiguous` for the same state, so a client that picked the
+ * path-matching row would silently show a project the archive will not serve. Two rows on one
+ * reference is ambiguity, and the tab has to say so.
+ *
+ * `canonical_address` is therefore corroboration and display, not a discriminator: callers may
+ * use it to show *where* a project is bound, and must not use it to choose *which* project.
+ *
+ * `worldIdentity` is not projected on the wire, so `world_unknown` cannot be distinguished
+ * from a same-world match. The authenticated owner Remote makes the archive and the workspace
+ * registry the same Host, but that is a transport fact, not something this function checked —
+ * hence the explicit `unsupported`/absence handling below rather than a silent assumption.
+ * @param workspace - the row the native registry attributed to the Session, or `undefined`
+ *   when the Session is in no workspace.
+ * @param projects - the decoded owner catalogue.
+ * @returns a discriminated result; only `bound` names a project.
+ */
+export type WorkspaceJoin =
+  | { readonly kind: "bound"; readonly project: ProjectCard; readonly binding: ProjectBindingDescriptor }
+  /** No Session workspace, so there is nothing to join. */
+  | { readonly kind: "no_workspace" }
+  /** Every row decoded, but at least one cannot say — the Host is too old for this join. */
+  | { readonly kind: "unsupported" }
+  /** No project names this workspace. */
+  | { readonly kind: "unbound" }
+  /** More than one project names this workspace: the Host would answer `binding_ambiguous`. */
+  | { readonly kind: "ambiguous"; readonly projects: readonly ProjectCard[] };
+
+export function joinWorkspace(workspace: JoinWorkspace | undefined, projects: readonly ProjectCard[]): WorkspaceJoin {
+  if (workspace === undefined) return { kind: "no_workspace" };
+  // `unsupported` is reported before any match on purpose. A partially-capable catalogue could
+  // contain the real binding in an unreadable row, so a "unbound" verdict drawn from rows that
+  // cannot speak would be a claim this Client is not entitled to make.
+  if (projects.some(project => project.binding === undefined)) return { kind: "unsupported" };
+  const matches = projects.filter(project => project.binding?.native_workspace_ref === workspace.workspaceId);
+  if (matches.length === 0) return { kind: "unbound" };
+  if (matches.length > 1) return { kind: "ambiguous", projects: matches };
+  return { kind: "bound", project: matches[0]!, binding: matches[0]!.binding! };
+}
+
 /** The authenticated owner's own subject, as the Host reports it on the owner catalogue. */
 export interface CurrentOwner {
   readonly kind: "owner";

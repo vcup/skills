@@ -896,6 +896,29 @@ export type Query = {
     readonly role: string;
     readonly task_context: Applicability;
 });
+/**
+ * The three facts that let a browser join "this Session's Workspace" to "this archive project".
+ *
+ * A `ProjectBinding` is a whole mapping — world identity, canonical address, native workspace
+ * and session ref, baseline. None of that belongs on a browser row: it is a Host fact, and a
+ * reader needs exactly one question answered, "may I attribute this project to this
+ * workspace?". So the row carries the claim, not the mapping.
+ *
+ * `active` is the literal `true` on purpose. A descriptor only ever describes an **active**
+ * binding: the store projects one when exactly one binding is active, and omits the field
+ * entirely otherwise (zero active bindings, or several). Encoding "not active" as `false`
+ * here would invent a fourth state the joining reader cannot act on, and would tempt a
+ * caller to attribute a project by a binding that no longer maps anything. Absence is the
+ * honest, documented way to say "this row names no single active binding".
+ *
+ * Wire casing follows the other project-row fields (`project_id`, `read_revision`,
+ * `binding_id`), because `ProjectSummary` *is* the wire row rather than a domain record.
+ */
+export interface ProjectBindingDescriptor {
+    readonly native_workspace_ref: string;
+    readonly canonical_address: string;
+    readonly active: true;
+}
 export interface ProjectSummary {
     readonly project_id: ProjectId;
     readonly title: string;
@@ -903,6 +926,15 @@ export interface ProjectSummary {
     readonly authorization_epoch: number;
     readonly capabilities: readonly string[];
     readonly binding_id?: string;
+    /**
+     * The active binding's descriptor, or absent when this project has no *single* active one.
+     *
+     * Additive and absent-tolerant: a Host built before this field existed sends nothing and
+     * every read still decodes. A Client must therefore treat absence as "this Host cannot
+     * say which workspace this project is bound to" — a distinct state from "bound to a
+     * different workspace", and never a reason to guess from a path or a title.
+     */
+    readonly binding?: ProjectBindingDescriptor;
 }
 export interface ReadPage<T = QueryItem> {
     readonly project_id: ProjectId;

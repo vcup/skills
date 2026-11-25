@@ -81,6 +81,7 @@
     "native/verify-learning.test.ts",
     "native/verify-product.test.ts",
     "native/verify-source.test.ts",
+    "owner-catalogue.test.ts",
     "owner-entry.test.ts",
     "owner-preserve.test.ts",
     "owner-remote.test.ts",
