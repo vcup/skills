@@ -41,7 +41,7 @@ import type { WorkspaceChoice } from "./workspaces.ts";
 import type { PaneSessions, RegistrySnapshot } from "./panel/session-source.ts";
 import { ensureEnsembleStyle } from "./panel/style.ts";
 import { paneBanners } from "./panel/banners.tsx";
-import { StateBody, type StateActions } from "./panel/states.tsx";
+import { StateBody, paneState, type StateActions } from "./panel/states.tsx";
 import { Badge, Button, EmptyState, Mono, SegmentedControl, Sheet, Skeleton } from "./ui/primitives.tsx";
 import { renderPreview, type PreviewLine } from "./preview.ts";
 
@@ -105,8 +105,18 @@ export interface WorkspaceInjected {
   readonly sessions: PaneSessions;
   /** Page views by segment. A sibling owns their implementation; the shell only places them. */
   readonly views?: Partial<Record<Segment, SegmentView>>;
-  /** The owner action forms. A sibling owns them; the shell only places them in the sheet. */
-  readonly ownerSurface?: ReactNode;
+  /**
+   * The owner action forms, as a **component** rather than a ready-made node.
+   *
+   * It takes the same {@link SegmentViewProps} a page view takes, and it is rendered as an
+   * element (`<OwnerSurface … />`) in both places it appears — the owner Sheet and the bootstrap
+   * card — so its own hooks belong to its own component scope. A `ReactNode` could not do that:
+   * a node is built at `inject` time, before any of these props exist, and would either be stale
+   * or would have to be called as a plain function, which would attach the surface's hooks to
+   * this shell. `projectId` is `""` on the bootstrap path, where no project exists yet and the
+   * surface's job is to create the binding.
+   */
+  readonly ownerSurface?: SegmentView;
 }
 
 /**
@@ -216,13 +226,21 @@ export function Workspace({ sessionId, controller, useWorkspace, useRegistry, re
     controller.navigate(SEGMENT_VIEW[target]);
   };
 
+  // One props object for the owner surface, shared by the sheet and the bootstrap card, so the
+  // two entries can never drift apart. `openSegment` is the same call the segment row makes.
+  const ownerProps: SegmentViewProps = { segment, t, state, controller, useWorkspace, projectId: boundId ?? "", openSegment: navigate };
+  const OwnerSurface = ownerSurface;
+  const ownerNode = OwnerSurface === undefined ? undefined : <OwnerSurface {...ownerProps} />;
+
   // The body: a full-pane state, or the segment's page view, or an honest placeholder.
-  const stateBody = StateBody({
-    project, t, actions, owner: catalogueRead, workspace, ownerSurface,
-    explain, selected: choice, bootstrap,
-  });
-  const view = views?.[segment];
-  const split = stateBody === undefined && view !== undefined;
+  // Rendered as ELEMENTS, never called as functions: `StateBody` and a page view are
+  // components, so calling them directly would splice their hooks into this shell's hook
+  // sequence and a segment switch would then change the hook count of `Workspace` itself
+  // (React error #310, measured in the client gate). `StateBody` happens to hold no hooks
+  // today, but that is a property of its current implementation, not of its contract.
+  const View = views?.[segment];
+  const hasState = paneState(project) !== undefined;
+  const split = !hasState && View !== undefined;
 
   const stateAttributes = {
     // The Client's own facts, published for the same reason the previous render layer did: from
@@ -266,10 +284,10 @@ export function Workspace({ sessionId, controller, useWorkspace, useRegistry, re
           {banners.map(banner => banner.node)}
         </div>
         <div className="ens-shell-body" data-body={split ? "split" : "single"}>
-          {stateBody !== undefined ? (
-            stateBody
-          ) : view !== undefined && boundId !== undefined ? (
-            view({ segment, t, state, controller, useWorkspace, projectId: boundId, openSegment: navigate })
+          {hasState ? (
+            <StateBody project={project} t={t} actions={actions} owner={catalogueRead} workspace={workspace} ownerSurface={ownerNode} explain={explain} selected={choice} bootstrap={bootstrap} />
+          ) : View !== undefined && boundId !== undefined ? (
+            <View segment={segment} t={t} state={state} controller={controller} useWorkspace={useWorkspace} projectId={boundId} openSegment={navigate} />
           ) : busy ? (
             <div className="ens-shell-state" role="status">
               <Skeleton rows={4} label={t("statePending")} />
@@ -292,7 +310,7 @@ export function Workspace({ sessionId, controller, useWorkspace, useRegistry, re
         * When the sibling's forms are not in this build the sheet says so rather than showing
         * disabled controls with no explanation. */}
       <Sheet open={ownerOpen} onClose={() => setOwnerOpen(false)} title={t("ownerActionsTitle")}>
-        {ownerSurface ?? <p className="ensemble-muted" data-owner-surface="absent">{t("ownerActionsMissing")}</p>}
+        {ownerNode ?? <p className="ensemble-muted" data-owner-surface="absent">{t("ownerActionsMissing")}</p>}
       </Sheet>
     </main>
   );

@@ -15,6 +15,16 @@ import { workspaceChoices, type WorkspaceRegistry } from "./workspaces.ts";
 import { observeWorkspaces, type RegistryContext } from "./registry-seam.ts";
 import { PaneSessions } from "./panel/session-source.ts";
 import { resolveSessionProject } from "./session-project.ts";
+import { WorkView } from "./pages/work.tsx";
+import { MaterialsView } from "./pages/materials.tsx";
+import { LearningView } from "./pages/learning.tsx";
+import { AuditView } from "./pages/audit.tsx";
+import { ActionsView } from "./pages/actions.tsx";
+
+const VIEWS: WorkspaceInjected["views"] = {
+  work: WorkView, materials: MaterialsView, learning: LearningView, audit: AuditView,
+};
+const OWNER: WorkspaceInjected["ownerSurface"] = ActionsView;
 
 declare module "@deepseek-ai/dsh-client-ui-slots" {
   interface LocaleNamespaceMap { "ensemble.workspace": LocaleKey; }
@@ -139,6 +149,8 @@ function compose(ctx: Context, remote: ArchiveRemote): () => Promise<void> {
       controller: sessions.source(sessionId).controllerActions,
       resolveProject: resolveSessionProject,
       sessions,
+      views: VIEWS,
+      ownerSurface: OWNER,
     }),
   }, Workspace)));
   let activeGeneration: number | undefined;
