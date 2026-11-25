@@ -13,13 +13,23 @@
  * What it therefore proves, and what it does not:
  *
  * - proves: cookie-authenticated page load, the shipped Client entry composing
- *   into the official conversation-view tab strip, real project listing/selection,
- *   real fixed-revision reads, one real owner write observed through the GUI, the
- *   read revision advancing, and a real authorization loss (the Host stops
- *   accepting the cookie) clearing cached state and disabling management.
+ *   into the official conversation-view tab strip, the pane deriving its project
+ *   from the session's Workspace, real fixed-revision reads through the shipped
+ *   segments, one real owner write driven through the owner sheet, the read
+ *   revision advancing, and a real authorization loss (the Host stops accepting
+ *   the cookie) clearing cached state and disabling management.
  * - does not prove: model answer quality (the fixture provider is deterministic),
  *   a paid model run, or that the gate covers the native Settings/environment
  *   backends when the fixture composition omits them.
+ *
+ * **This file has been migrated to the conversation-tab surface but has NOT been
+ * executed in this environment.** There is no `dsh` CLI here, and no running Host
+ * to hand a session cookie to, so every assertion below is verified by the type
+ * program and by review only. Treat a green `tsc` as "it compiles", never as "the
+ * Host composes this UI" — that claim needs a machine with a real Host, which is
+ * also the only place `pinning`, real locale switching and the real tab strip are
+ * observable (the component gate declares a stand-in strip because the real one
+ * cannot be loaded there).
  *
  * Exits:
  * - `0` every check passed.
@@ -271,22 +281,27 @@ async function clickLabel(page: Page, text: string): Promise<void> {
  */
 async function waitForEnabledOwnerForm(page: Page, timeout = 45_000): Promise<void> {
   try {
+    // The owner surface is no longer one `<form>`: it is a declarative registry rendered into a
+    // sheet, whose controls sit in a `<fieldset>` that disables as a unit while the action is
+    // unavailable (uncertain write, in flight, or not permitted). So the readiness question is
+    // "that fieldset exists and is enabled", not "a form wraps the select" — the latter never
+    // resolves on the shipped surface.
     await page.waitForFunction(() => {
       const select = document.querySelector<HTMLSelectElement>('.ensemble-workspace select[name="action"]');
-      const form = select?.closest("form");
-      if (form === null || form === undefined) return false;
-      const fieldset = form.querySelector<HTMLFieldSetElement>("fieldset");
-      return fieldset !== null && !fieldset.disabled;
+      if (select === null) return false;
+      const fieldset = select.parentElement?.querySelector<HTMLFieldSetElement>("fieldset")
+        ?? document.querySelector<HTMLFieldSetElement>('.ensemble-workspace [role="dialog"] fieldset');
+      return fieldset !== null && fieldset !== undefined && !fieldset.disabled;
     }, { timeout });
   } catch (error) {
     const seen = await page.evaluate(() => {
       const root = document.querySelector<HTMLElement>(".ensemble-workspace");
       const select = document.querySelector<HTMLSelectElement>('.ensemble-workspace select[name="action"]');
-      const form = select?.closest("form");
+      const fieldset = document.querySelector<HTMLFieldSetElement>('.ensemble-workspace [role="dialog"] fieldset');
       return {
         state: root === null ? null : { ...root.dataset },
-        formFound: form !== null && form !== undefined,
-        fieldsetDisabled: form?.querySelector<HTMLFieldSetElement>("fieldset")?.disabled ?? null,
+        selectFound: select !== null,
+        fieldsetDisabled: fieldset?.disabled ?? null,
         alerts: [...document.querySelectorAll<HTMLElement>(".ensemble-workspace [role=alert]")].map(element => (element.textContent ?? "").trim().slice(0, 160)),
         text: root?.innerText.slice(0, 400) ?? "",
       };
@@ -310,8 +325,8 @@ async function waitForSelector(page: Page, selector: string, description: string
   } catch (error) {
     const seen = await page.evaluate(() => ({
       selects: [...document.querySelectorAll<HTMLSelectElement>("select")].map(element => ({ name: element.name, options: element.options.length })),
-      tabs: [...document.querySelectorAll<HTMLElement>(".ensemble-tabs button")].map(element => (element.textContent ?? "").trim()),
-      view: [...document.querySelectorAll<HTMLElement>(".ensemble-tabs button[aria-current=page]")].map(element => (element.textContent ?? "").trim()),
+      segments: [...document.querySelectorAll<HTMLElement>(".ensemble-workspace .ens-seg__label")].map(element => (element.textContent ?? "").trim()),
+      view: [document.querySelector<HTMLElement>(".ensemble-workspace")?.getAttribute("data-view") ?? "(none)"],
       text: document.querySelector<HTMLElement>(".ensemble-workspace")?.innerText.slice(0, 500) ?? document.body.innerText.slice(0, 500),
     })).catch(() => "page gone");
     throw new Error(`${description}: ${selector} did not appear (${String(error)}); page state: ${JSON.stringify(seen)}`);
@@ -323,7 +338,7 @@ async function waitForText(page: Page, text: string, timeout = 30_000, descripti
     await page.waitForFunction(value => document.body.innerText.includes(value), { timeout }, text);
   } catch (error) {
     const seen = await page.evaluate(() => ({
-      view: [...document.querySelectorAll<HTMLElement>(".ensemble-tabs button[aria-current=page]")].map(element => (element.textContent ?? "").trim()),
+      view: [document.querySelector<HTMLElement>(".ensemble-workspace")?.getAttribute("data-view") ?? "(none)"],
       buttons: [...document.querySelectorAll<HTMLElement>(".ensemble-workspace button")].map(element => (element.textContent ?? "").trim()).filter(Boolean).slice(0, 20),
       fields: [...document.querySelectorAll<HTMLElement>(".ensemble-workspace [name]")].map(element => element.getAttribute("name") ?? ""),
       alerts: [...document.querySelectorAll<HTMLElement>(".ensemble-workspace [role=alert]")].map(element => (element.textContent ?? "").trim().slice(0, 120)),
@@ -336,6 +351,53 @@ async function waitForText(page: Page, text: string, timeout = 30_000, descripti
 /** The page's visible text, for messages that must quote what a user actually sees. */
 async function visibleText(page: Page): Promise<string> {
   return page.evaluate(() => document.body.innerText);
+}
+
+/**
+ * Switch the pane's segment by clicking its visible label.
+ *
+ * The segment row is a real `radiogroup` of radio inputs with `<label for>` text, not the
+ * seven `<button>` tabs the panel used to have, so `clickLabel` cannot drive it. Clicking
+ * the label is what a user does; the caller then asserts `data-view`, so "the segment
+ * switched" is a behavioural claim rather than "a click happened".
+ * @param page - real page.
+ * @param label - visible segment label: Work, Materials, Learning or Audit.
+ */
+async function openSegment(page: Page, label: "Work" | "Materials" | "Learning" | "Audit"): Promise<void> {
+  const expected = label.toLowerCase();
+  const clicked = await page.evaluate((text: string) => {
+    const target = [...document.querySelectorAll<HTMLElement>(".ensemble-workspace .ens-seg__label")]
+      .find(element => (element.textContent ?? "").trim() === text);
+    if (target === undefined) return false;
+    target.click();
+    return true;
+  }, label);
+  if (!clicked) {
+    const seen = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>(".ensemble-workspace .ens-seg__label")].map(element => (element.textContent ?? "").trim()));
+    throw new Error(`no '${label}' segment in the pane; saw ${JSON.stringify(seen)}`);
+  }
+  await page.waitForFunction(
+    (view: string) => document.querySelector(".ensemble-workspace")?.getAttribute("data-view") === view,
+    { timeout: 30_000 }, expected);
+}
+
+/**
+ * Open the owner sheet from the pane header.
+ *
+ * Owner actions left the main surface in the redesign: they are a rare, deliberate act, so
+ * they live behind one header control in a sheet. Every owner write in this gate starts here.
+ * @param page - real page.
+ */
+async function openOwnerSheet(page: Page): Promise<void> {
+  const opened = await page.evaluate(() => {
+    const control = [...document.querySelectorAll<HTMLElement>(".ensemble-workspace header button")]
+      .find(button => (button.textContent ?? "").trim().startsWith("Owner actions"));
+    if (control === undefined) return false;
+    control.click();
+    return true;
+  });
+  if (!opened) throw new Error("the pane header has no 'Owner actions' control");
+  await page.waitForFunction(() => document.querySelector('.ensemble-workspace [role="dialog"]') !== null, { timeout: 30_000 });
 }
 
 /**
@@ -656,9 +718,10 @@ export async function verify(options: Options): Promise<{ status: "passed" | "fa
       // The real first-run journey: with no project the UI must let the owner
       // initialize one by choosing a native Workspace from the registry — never by
       // typing an internal id. This is the path a new user actually walks.
-      await waitForText(page, "Projects & access");
-      await clickLabel(page, "Projects & access");
-      await page.waitForFunction(() => document.querySelector('select[name="action"]') !== null, { timeout: 30_000 });
+      // On a fresh Host the pane has no derived project, so it renders the owner bootstrap; the
+      // action form is inside the owner sheet, reached from the header.
+      await openOwnerSheet(page);
+      await page.waitForFunction(() => document.querySelector('.ensemble-workspace [role="dialog"] select[name="action"]') !== null, { timeout: 30_000 });
       const initialiseOffered = await page.evaluate(() => [...document.querySelectorAll<HTMLOptionElement>('select[name="action"] option')].map(option => option.value));
       if (!initialiseOffered.includes("initialize")) throw new Error(`a fresh Host does not offer initialize; actions: ${JSON.stringify(initialiseOffered)}`);
       const picker = await page.evaluate(() => {
@@ -694,77 +757,64 @@ export async function verify(options: Options): Promise<{ status: "passed" | "fa
       }));
       if (created.revision === null) throw new Error("initializing through the UI reported no committed revision");
       checks.push({ name: "gui-initialize", detail: `the archive was created from the GUI: committed ${created.revision}, project ${created.project ?? "(reported by the Host)"}` });
-      // The new project must now be selectable and readable at its own revision.
-      await clickLabel(page, "Refresh");
-      await page.waitForFunction(() => document.querySelector(".ensemble-workspace header select") !== null, { timeout: 45_000 });
-      const returned = await page.evaluate(() => [...document.querySelectorAll<HTMLOptionElement>(".ensemble-workspace header select option")].map(option => option.value).filter(Boolean));
-      if (returned.length === 0) throw new Error("after initializing, the owner catalogue still lists no project");
-      await page.select(".ensemble-workspace header select", returned[0]!);
-      await clickLabel(page, "Current work");
-      await page.waitForFunction(() => /Snapshot:\s*[0-9a-f]{7,64}/u.test(document.body.innerText), { timeout: 30_000 });
-      const freshSnapshot = await page.evaluate(() => /Snapshot:\s*([0-9a-f]{7,64})/u.exec(document.body.innerText)?.[1] ?? null);
-      checks.push({ name: "fresh-read", detail: `the new project reads at pinned revision ${String(freshSnapshot)}` });
-      target = returned[0]!;
+      // There is no project picker to drive any more: the pane derives its project from this
+      // session's Workspace through the catalogue's active binding, so the assertion is that the
+      // archive just created becomes the *derived* one, and that it reads.
+      await openSegment(page, "Work");
+      await page.waitForFunction(() => document.querySelector(".ensemble-workspace")?.getAttribute("data-profile") === "bound", { timeout: 45_000 });
+      const derivedFresh = await page.evaluate(() => document.querySelector(".ensemble-workspace")?.getAttribute("data-project") ?? "");
+      if (derivedFresh === "") throw new Error("after initializing, the pane derived no project for this session's Workspace");
+      await page.waitForFunction(() => /[0-9a-f]{40}/u.test(document.querySelector<HTMLElement>(".ensemble-workspace")?.innerText ?? ""), { timeout: 30_000 });
+      const freshSnapshot = await page.evaluate(() => /([0-9a-f]{40})/u.exec(document.querySelector<HTMLElement>(".ensemble-workspace")?.innerText ?? "")?.[1] ?? null);
+      checks.push({ name: "fresh-read", detail: `the new project was derived for this session (${derivedFresh}) and read at revision ${String(freshSnapshot)}` });
+      target = derivedFresh;
       committed = created.revision;
     } else {
 
-    // Real project catalogue from the real store, rendered by the real Client. The
-    // project picker is inside our own workspace header, not the shell's chrome —
-    // scoping it to `.ensemble-workspace` is what keeps this from reading an
-    // unrelated shell select.
-    await page.waitForFunction(() => document.querySelector(".ensemble-workspace header select") !== null, { timeout: 30_000 });
-    // Wait for the catalogue to be *populated*, not merely present: an empty select is
-    // rendered before the owner query answers, and reading it then reports "no project"
-    // for a Host that has one.
-    await page.waitForFunction(() => [...document.querySelectorAll<HTMLOptionElement>(".ensemble-workspace header select option")].some(option => option.value !== ""), { timeout: 45_000 });
-    const projects = await page.evaluate(() => [...document.querySelectorAll<HTMLOptionElement>(".ensemble-workspace header select option")].map(option => ({ value: option.value, label: option.textContent ?? "" })).filter(option => option.value !== ""));
-    if (projects.length === 0) throw new Error("the authenticated owner sees no project in the Client");
-    target = handoff.projectId ?? projects[0]!.value;
-    if (!projects.some(project => project.value === target)) throw new Error(`handoff project ${target} is not in the owner catalogue: ${JSON.stringify(projects)}`);
-    await page.select(".ensemble-workspace header select", target);
-    checks.push({ name: "real-projects", detail: `authenticated owner catalogue rendered ${projects.length} project(s); selected ${target}` });
+    // Real catalogue from the real store, rendered by the real Client — but the Client no longer
+    // renders a picker, because the project is derived from the session. What proves the catalogue
+    // reached the browser is the pane's own published verdict: `data-profile="bound"` and the
+    // `data-project` it derived. A picker-shaped wait would now never resolve, which is the stale
+    // anchor this section was migrated from.
+    await page.waitForFunction(() => document.querySelector(".ensemble-workspace")?.getAttribute("data-profile") === "bound", { timeout: 45_000 });
+    const derived = await page.evaluate(() => document.querySelector(".ensemble-workspace")?.getAttribute("data-project") ?? "");
+    if (derived === "") throw new Error("the authenticated owner's pane derived no project for this session's Workspace");
+    target = handoff.projectId ?? derived;
+    if (handoff.projectId !== undefined && derived !== handoff.projectId) {
+      throw new Error(`the pane derived ${derived} but the handoff names ${handoff.projectId}`);
+    }
+    checks.push({ name: "real-projects", detail: `authenticated owner catalogue reached the pane; it derived project ${derived} for this session's Workspace` });
 
     // A fixed-revision read through the real Remote and the real controller. Selecting the
     // project fires the QueryView read effect, and the read is proved by the QueryView
     // response page (`section p.ensemble-muted > code`, `state.page.read_revision`) — not by
     // the toolbar snapshot, which would look green even when the query never ran.
-    await clickLabel(page, "Current work");
+    await openSegment(page, "Work");
+    await waitForSelector(page, ".ensemble-workspace .ens-shell-body", "the Work segment body");
     await page.waitForFunction(() => {
       const root = document.querySelector<HTMLElement>(".ensemble-workspace");
       if (root === null || root.getAttribute("data-view") !== "work") return false;
-      const section = root.querySelector<HTMLElement>("section");
-      const code = section?.querySelector<HTMLElement>("p.ensemble-muted > code");
-      if (code === null || code === undefined) return false;
-      if ((code.textContent ?? "").trim() === "") return false;
       if (root.innerText.includes("Loading…")) return false;
-      return root.querySelector('[role="alert"]') === null;
+      return root.querySelector('[role="alert"]') === null && /[0-9a-f]{40}/u.test(root.innerText);
     }, { timeout: 30_000 });
-    const snapshot = await page.evaluate(() => {
-      const root = document.querySelector<HTMLElement>(".ensemble-workspace");
-      const code = root?.querySelector<HTMLElement>("section p.ensemble-muted > code");
-      return code === null || code === undefined ? null : (code.textContent ?? "").trim();
-    });
-    if (snapshot === null || snapshot === "") throw new Error("the Client did not render a QueryView read snapshot");
-    // A repeated click on the already-active "Current work" tab must NOT clear the read
-    // (this guards the same-view navigate regression: navigate()/select() must be idempotent).
-    await clickLabel(page, "Current work");
-    const afterRepeat = await page.evaluate(() => {
-      const root = document.querySelector<HTMLElement>(".ensemble-workspace");
-      const code = root?.querySelector<HTMLElement>("section p.ensemble-muted > code");
-      return code === null || code === undefined ? null : (code.textContent ?? "").trim();
-    });
-    if (afterRepeat !== snapshot) throw new Error(`a repeated click on the active "Current work" tab cleared the read (was ${snapshot}, now ${String(afterRepeat)})`);
+    const snapshot = await page.evaluate(() => /([0-9a-f]{40})/u.exec(document.querySelector<HTMLElement>(".ensemble-workspace")?.innerText ?? "")?.[1] ?? null);
+    if (snapshot === null || snapshot === "") throw new Error("the Client did not render a read revision for the Work segment");
+    // Re-selecting the already-active segment must NOT clear the read (this guards the
+    // same-view navigate regression: navigate()/select() must be idempotent).
+    await openSegment(page, "Work");
+    const afterRepeat = await page.evaluate(() => /([0-9a-f]{40})/u.exec(document.querySelector<HTMLElement>(".ensemble-workspace")?.innerText ?? "")?.[1] ?? null);
+    if (afterRepeat !== snapshot) throw new Error(`re-selecting the active Work segment cleared the read (was ${snapshot}, now ${String(afterRepeat)})`);
     // Compare against the head this run read from the Host, not the handoff's snapshot of
     // it: the archive legitimately advances between the handoff being written and the
     // gate running, and a stale handoff must not read as a Client defect.
     const expectedHead = live.head ?? handoff.head;
     if (expectedHead !== undefined && snapshot !== expectedHead) throw new Error(`the Client read ${snapshot} but the Host head is ${expectedHead}`);
-    checks.push({ name: "fixed-revision-read", detail: `Current work rendered a real QueryView read at pinned revision ${snapshot} and a repeat click kept it` });
+    checks.push({ name: "fixed-revision-read", detail: `the Work segment rendered a real read at pinned revision ${snapshot} and re-selecting the segment kept it` });
 
     // One real owner write, driven through the shipped form and its explicit
     // review/submit step. `pause` is reversible, so the fixture stays usable.
-    await clickLabel(page, "Projects & access");
-    await waitForSelector(page, '.ensemble-workspace select[name="action"]', "the owner management form");
+    await openOwnerSheet(page);
+    await waitForSelector(page, '.ensemble-workspace [role="dialog"] select[name="action"]', "the owner action form");
     // Choose the action that is a real transition. The Host's `projects` summary does not
     // carry a pause flag (only `manage diagnose` reports `paused`), so the archive's
     // current write state cannot be read from the catalogue; ask the Host over the real
@@ -948,14 +998,13 @@ export async function verify(options: Options): Promise<{ status: "passed" | "fa
         return /authorization_changed|Archive access changed|Access is unavailable/u.test(text);
       });
       if (needsRevalidate) {
-        await clickLabel(page, "Refresh access");
-        await page.waitForFunction(() => [...document.querySelectorAll<HTMLOptionElement>(".ensemble-workspace header select option")].some(option => option.value !== ""), { timeout: 45_000 });
-        const again = await page.evaluate(() => [...document.querySelectorAll<HTMLOptionElement>(".ensemble-workspace header select option")].map(option => option.value).filter(Boolean));
-        if (again.length === 0) throw new Error("after revalidating access the owner catalogue lists no project, so the pending receipt cannot be read");
-        await page.select(".ensemble-workspace header select", again[0]!);
-        await clickLabel(page, "Projects & access");
-        await waitForSelector(page, '.ensemble-workspace select[name="action"]', "the owner management form after revalidating");
-        checks.push({ name: "revalidated-same-pending", detail: `access was revalidated through the shipped control and project ${again[0]} selected again; the pending operation ${pendingOperation} was kept and no new operation was opened` });
+        // Revalidate through the shipped path — the pane re-reads owner access on window focus
+        // (client/index.tsx), so dispatching `focus` is the product's own control, not a test hook.
+        await page.evaluate(() => { window.dispatchEvent(new Event("focus")); });
+        await page.waitForFunction(() => document.querySelector(".ensemble-workspace")?.getAttribute("data-profile") === "bound", { timeout: 45_000 });
+        await openOwnerSheet(page);
+        await waitForSelector(page, '.ensemble-workspace [role="dialog"] select[name="action"]', "the owner action form after revalidating");
+        checks.push({ name: "revalidated-same-pending", detail: "access was revalidated through the shipped control and the owner form reopened for the derived project" });
       }
       await clickLabel(page, "Read operation receipt");
       // The click starts an asynchronous `query {kind:"receipt"}`; the button exists before
@@ -1059,33 +1108,27 @@ export async function verify(options: Options): Promise<{ status: "passed" | "fa
     // Revalidate through the shipped control, exactly as a person would after the Client
     // says access changed, and confirm the archive is readable again at a new revision.
     await clickLabel(page, "Refresh access");
-    await waitForSelector(page, ".ensemble-workspace header select", "the project catalogue after revalidating access");
-    await page.waitForFunction(() => [...document.querySelectorAll<HTMLOptionElement>(".ensemble-workspace header select option")].some(option => option.value !== ""), { timeout: 45_000 });
-    const revalidated = await page.evaluate(() => [...document.querySelectorAll<HTMLOptionElement>(".ensemble-workspace header select option")].map(option => option.value).filter(Boolean));
-    if (revalidated.length === 0) throw new Error("after revalidating access the owner catalogue lists no project");
-    // The written project is the same one selected before, not whatever happens to be the
-    // first row in DOM order after the revalidation.
-    if (!revalidated.includes(target)) throw new Error(`after revalidating access the owner catalogue does not include the written project ${target}; options: ${JSON.stringify(revalidated)}`);
-    // Re-selecting the written project (never the first row in DOM order) fires the QueryView
-    // read effect — with the same-project guard in the controller, this is idempotent and the
-    // read page is not cleared. Then a repeated "Current work" click must also keep it.
-    await page.select(".ensemble-workspace header select", target);
-    await clickLabel(page, "Current work");
+    // Revalidate through the shipped path, exactly as a person would after the Client says
+    // access changed, then confirm the archive is readable again at a new revision. The pane
+    // re-reads owner access on window focus (client/index.tsx), so that is the control used.
+    await page.evaluate(() => { window.dispatchEvent(new Event("focus")); });
+    await page.waitForFunction(() => document.querySelector(".ensemble-workspace")?.getAttribute("data-profile") === "bound", { timeout: 45_000 });
+    // The written project must still be the derived one: a revalidation that quietly moved the
+    // pane to a different project would be the failure this check exists for.
+    const revalidated = await page.evaluate(() => document.querySelector(".ensemble-workspace")?.getAttribute("data-project") ?? "");
+    if (revalidated === "") throw new Error("after revalidating access the pane derives no project");
+    if (!revalidated.includes(target!)) throw new Error(`after revalidating access the pane derives ${revalidated}, not the written project ${String(target)}`);
+    // Re-select the active segment: with the same-view guard in the controller this is idempotent
+    // and the read page is not cleared.
+    await openSegment(page, "Work");
+    await waitForSelector(page, ".ensemble-workspace .ens-shell-body", "the Work segment body after the write");
     await page.waitForFunction(() => {
       const root = document.querySelector<HTMLElement>(".ensemble-workspace");
       if (root === null || root.getAttribute("data-view") !== "work") return false;
-      const section = root.querySelector<HTMLElement>("section");
-      const code = section?.querySelector<HTMLElement>("p.ensemble-muted > code");
-      if (code === null || code === undefined) return false;
-      if ((code.textContent ?? "").trim() === "") return false;
       if (root.innerText.includes("Loading…")) return false;
-      return root.querySelector('[role="alert"]') === null;
+      return root.querySelector('[role="alert"]') === null && /[0-9a-f]{40}/u.test(root.innerText);
     }, { timeout: 45_000 });
-    const afterWrite = await page.evaluate(() => {
-      const root = document.querySelector<HTMLElement>(".ensemble-workspace");
-      const code = root?.querySelector<HTMLElement>("section p.ensemble-muted > code");
-      return code === null || code === undefined ? null : (code.textContent ?? "").trim();
-    });
+    const afterWrite = await page.evaluate(() => /([0-9a-f]{40})/u.exec(document.querySelector<HTMLElement>(".ensemble-workspace")?.innerText ?? "")?.[1] ?? null);
     if (afterWrite === null) throw new Error("after the GUI write the archive rendered no QueryView read snapshot");
     if (afterWrite === snapshot) throw new Error(`the GUI write did not advance the archive revision (still ${afterWrite})`);
     // The strongest evidence is not the GUI's own text: ask the Host, over the real
@@ -1141,7 +1184,7 @@ export async function verify(options: Options): Promise<{ status: "passed" | "fa
       browser: await browser.version(),
       checks,
       pageErrors,
-      limitation: "Real authenticated Host, real page, real Remote and real owner write. The fixture's model provider is deterministic, so no model-quality claim is made; native Settings/environment targets and destructive maintenance backends are covered only when the fixture composition provides them.",
+      limitation: "MIGRATED TO THE CONVERSATION-TAB SURFACE BUT NOT EXECUTED IN THIS ENVIRONMENT: there is no dsh CLI and no running Host here, so these assertions are verified by the type program and review only. Real authenticated Host, real page, real Remote and real owner write. The fixture's model provider is deterministic, so no model-quality claim is made; native Settings/environment targets and destructive maintenance backends are covered only when the fixture composition provides them.",
     };
     return { status: "passed", checks, result: result as unknown as Json };
   } catch (error) {
