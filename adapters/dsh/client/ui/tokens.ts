@@ -852,6 +852,9 @@ body[data-ds-dark-theme] .ensemble-workspace {
   align-items: center;
   gap: var(--ens-space-2);
   max-width: 100%;
+  /* A copy chip is a control: it must clear the 24px target minimum even when the value it
+     renders shrinks (measured at 8px wide in the audit chain before this rule). */
+  min-width: 24px;
   min-height: 24px;
   padding: 1px var(--ens-space-2);
   border: none;
@@ -950,6 +953,234 @@ body[data-ds-dark-theme] .ensemble-workspace {
 .ensemble-workspace img { max-width: 100%; }
 
 /* ============================================================
+   Page views (pages/work | materials | learning | audit)
+   ------------------------------------------------------------
+   Geometry the four page bodies need and the component classes above do not
+   express: the 300px master column with its own scroller (so the table header can
+   stick), the fluid inspector, the 36px ledger row and the timeline ledger. These
+   live HERE, in the one token vocabulary, rather than in a second stylesheet —
+   a page-specific class that no stylesheet defines is exactly how the previous
+   render layer rotted. Every rule is expressed in --ens-* tokens, so light/dark
+   follow automatically and a token change moves the pages with it.
+   ============================================================ */
+
+/* ---- the two body cells: each owns its scroller ---- */
+.ensemble-workspace .ens-page-master {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  background: var(--ens-surface);
+  border-inline-end: 1px solid var(--ens-border);
+  /* A size container: the table's columns answer to the CELL width, not the viewport. */
+  container-type: inline-size;
+}
+.ensemble-workspace .ens-page-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.ensemble-workspace .ens-page-inspector { min-width: 0; min-height: 0; overflow: auto; background: var(--ens-bg); }
+
+/* ---- master header / footer: quiet ledger bands, not app chrome ---- */
+.ensemble-workspace .ens-page-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--ens-space-3);
+  min-height: 34px;
+  padding: var(--ens-space-2) var(--ens-space-4);
+  border-bottom: 1px solid var(--ens-border);
+  font: var(--ens-type-label);
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--ens-text-2);
+}
+.ensemble-workspace .ens-page-head-gap { margin-inline-start: auto; }
+.ensemble-workspace .ens-page-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--ens-space-3);
+  justify-content: space-between;
+  min-height: 30px;
+  padding: var(--ens-space-2) var(--ens-space-4);
+  border-top: 1px solid var(--ens-border);
+  font: var(--ens-type-label);
+  color: var(--ens-text-2);
+}
+
+/* ---- inspector body: one vertical rhythm for every segment ---- */
+.ensemble-workspace .ens-page-pad {
+  display: grid;
+  gap: var(--ens-space-4);
+  align-content: start;
+  padding: var(--ens-space-4) var(--ens-space-5) var(--ens-space-6);
+}
+.ensemble-workspace .ens-page-stack { display: grid; gap: var(--ens-space-3); }
+.ensemble-workspace .ens-page-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--ens-space-3); }
+.ensemble-workspace .ens-page-title { font: var(--ens-type-page); margin: 0; overflow-wrap: anywhere; }
+.ensemble-workspace .ens-page-section {
+  font: var(--ens-type-section);
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: var(--ens-space-3);
+  flex-wrap: wrap;
+}
+.ensemble-workspace .ens-page-label {
+  font: var(--ens-type-label);
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--ens-text-2);
+}
+.ensemble-workspace .ens-page-note { font: var(--ens-type-label); font-weight: 400; color: var(--ens-text-2); }
+.ensemble-workspace .ens-page-prose { font: var(--ens-type-cell); color: var(--ens-text); margin: 0; overflow-wrap: anywhere; }
+.ensemble-workspace .ens-page-muted { font: var(--ens-type-cell); color: var(--ens-text-2); margin: 0; }
+/* 11px mono is label-sized text, so it takes the secondary ink: tertiary measures 3.0:1
+   on the surface fill, which fails AA at this size (found by pages-harness/measure.mjs). */
+.ensemble-workspace .ens-page-mono { font-family: var(--ens-font-mono); font-size: 11px; color: var(--ens-text-2); white-space: nowrap; }
+.ensemble-workspace .ens-page-mono--wrap { white-space: normal; overflow-wrap: anywhere; }
+
+/* ---- ledger rows in a master cell: two-line title, meta column right-aligned ----
+   The density rules target the master's own table rather than a modifier class: the Table
+   primitive takes no className, so an "ens-page-table" selector would be a class that no
+   markup ever carries. */
+.ensemble-workspace .ens-page-master .ens-table tbody td { padding-block: 5px; vertical-align: top; }
+.ensemble-workspace .ens-page-master .ens-table thead th { padding-block: var(--ens-space-2); }
+.ensemble-workspace .ens-page-cells { display: grid; gap: 2px; min-height: 26px; align-content: center; }
+.ensemble-workspace .ens-page-pick {
+  display: block;
+  width: 100%;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ens-text);
+  font: 500 12.5px/1.3 var(--ens-font-ui);
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.ensemble-workspace .ens-page-pick:hover { text-decoration: underline; }
+.ensemble-workspace .ens-page-excerpt {
+  font: var(--ens-type-cell);
+  color: var(--ens-text-2);
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+/* The raw object id is the first thing to go in a narrow master: it is already stated in the
+   inspector and in the pane header, and a middle-shortened id wraps into two fragments.
+   The CELL width decides, not the viewport — the master is a size container. */
+@container (max-width: 400px) {
+  .ensemble-workspace .ens-page-col-id { display: none; }
+}
+
+/* ---- timeline ledger: one invocation's evidence, in recorded order ---- */
+.ensemble-workspace .ens-page-timeline {
+  display: grid;
+  border: 1px solid var(--ens-border);
+  border-radius: var(--ens-radius-2);
+  overflow: hidden;
+  background: var(--ens-surface);
+}
+.ensemble-workspace .ens-page-ev {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  gap: var(--ens-space-3);
+  padding: var(--ens-space-3) var(--ens-space-4);
+  border-bottom: 1px solid var(--ens-border);
+}
+.ensemble-workspace .ens-page-ev:last-child { border-bottom: 0; }
+.ensemble-workspace .ens-page-ev--attempt { background: var(--ens-raised); }
+.ensemble-workspace .ens-page-kind {
+  justify-self: start;
+  align-self: start;
+  padding: 1px 4px;
+  border: 1px solid var(--ens-border);
+  border-radius: 3px;
+  background: var(--ens-overlay);
+  font-family: var(--ens-font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ens-text-2);
+}
+.ensemble-workspace .ens-page-ev-title { font: 500 12.5px/1.35 var(--ens-font-ui); overflow-wrap: anywhere; }
+.ensemble-workspace .ens-page-ev-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ens-space-3);
+  margin-top: 2px;
+  font: var(--ens-type-label);
+  color: var(--ens-text-2);
+}
+.ensemble-workspace .ens-page-ev-note {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ens-space-3);
+  align-items: baseline;
+  margin-top: 3px;
+  font: var(--ens-type-cell);
+  color: var(--ens-text-2);
+  overflow-wrap: anywhere;
+}
+
+/* ---- decision strip: the verdict controls, separated by a dashed rule ---- */
+.ensemble-workspace .ens-page-decision {
+  display: grid;
+  gap: var(--ens-space-3);
+  padding: var(--ens-space-3) var(--ens-space-4);
+  border-top: 1px dashed var(--ens-border);
+  background: var(--ens-raised);
+}
+.ensemble-workspace .ens-page-decision-actions { display: flex; flex-wrap: wrap; gap: var(--ens-space-3); align-items: center; }
+.ensemble-workspace .ens-page-decision-actions .ens-page-label { margin-inline-end: auto; }
+
+/* ---- scope/object picker band above a master list ---- */
+.ensemble-workspace .ens-page-picker {
+  display: grid;
+  gap: var(--ens-space-2);
+  padding: var(--ens-space-3) var(--ens-space-4);
+  border-bottom: 1px solid var(--ens-border);
+  background: var(--ens-surface);
+}
+.ensemble-workspace .ens-page-picker .ens-select,
+.ensemble-workspace .ens-page-picker .ens-input { min-height: 32px; }
+
+/* ---- inert preview: text only, its own scroller, never a remote load ---- */
+.ensemble-workspace .ens-page-preview {
+  border: 1px solid var(--ens-border);
+  border-radius: var(--ens-radius-2);
+  background: var(--ens-surface);
+  padding: var(--ens-space-3) var(--ens-space-4);
+  max-height: 46vh;
+  overflow: auto;
+}
+.ensemble-workspace .ens-page-preview .ensemble-safe-preview p { margin: 0 0 var(--ens-space-2); }
+.ensemble-workspace .ens-page-preview .ensemble-safe-preview p:last-child { margin-bottom: 0; }
+.ensemble-workspace .ens-page-preview h3 { font: var(--ens-type-section); margin: var(--ens-space-3) 0 var(--ens-space-2); }
+.ensemble-workspace .ens-page-raw {
+  margin: 0;
+  max-height: 46vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--ens-code-bg);
+  border-radius: var(--ens-radius-1);
+  padding: var(--ens-space-3);
+  font: var(--ens-type-mono);
+}
+
+/* 390px: one column; the inspector arrives as a sheet, so nothing may clip. */
+@media (max-width: 819px) {
+  .ensemble-workspace .ens-page-master { border-inline-end: 0; border-bottom: 1px solid var(--ens-border); }
+  .ensemble-workspace .ens-page-pad { padding: var(--ens-space-3); }
+  .ensemble-workspace .ens-page-preview,
+  .ensemble-workspace .ens-page-raw { max-height: none; }
+}
+
+/* ============================================================
    Motion — reduced-motion contract from the spec §7:
    shimmer goes static, sheets fade, everything else is 0.01ms.
    ============================================================ */
@@ -966,6 +1197,31 @@ body[data-ds-dark-theme] .ensemble-workspace {
     opacity: .6;
   }
   .ensemble-workspace .ens-sheet { animation: none; }
+}
+
+/* ============================================================
+   Owner surface — review split (form left, frozen review right, sticky).
+   ============================================================ */
+.ensemble-workspace .ens-review-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--ens-space-5);
+  align-items: start;
+}
+.ensemble-workspace .ens-review-panel {
+  position: sticky;
+  top: var(--ens-space-3);
+}
+
+/* The review decision must sit beside the form at the primary width; below ~640px the
+   two columns collapse to a stack (the sheet is already full-width at ≤480px). */
+@media (max-width: 640px) {
+  .ensemble-workspace .ens-review-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ensemble-workspace .ens-review-panel {
+    position: static;
+  }
 }
 
 /* ============================================================
