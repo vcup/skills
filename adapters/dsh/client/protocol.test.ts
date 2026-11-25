@@ -10,7 +10,7 @@
  * @module adapters/dsh/client/protocol.test
  */
 import { describe, expect, test } from "bun:test";
-import { ClientFailure, decodeOwner, decodeDeployment, deploymentSourceWorld, locationWorld, decodeGrantSubjects, grantSubjects, decodeReplicaHandles, decodeReplicas, decodeHandles, decodeBindingDescriptor, decodeProjects, joinWorkspace, type ProjectCard } from "./protocol.ts";
+import { ClientFailure, decodeOwner, decodeDeployment, deploymentSourceWorld, locationWorld, decodeGrantSubjects, grantSubjects, decodeReplicaHandles, decodeReplicas, decodeHandles, decodeBindingDescriptor, decodeBindingState, decodeProjects, joinWorkspace, type ProjectCard } from "./protocol.ts";
 
 /** A complete owner answer, with the subject this file varies. */
 const answer = (current_owner: unknown) => ({
@@ -28,13 +28,14 @@ const answer = (current_owner: unknown) => ({
 const SUBJECT = { kind: "owner", ownerId: "owner-1", hostAuthorityId: "host-1" } as const;
 
 /** A complete catalogue row, with the active-binding descriptor under test. */
-const row = (binding?: unknown) => ({
+const row = (binding?: unknown, binding_state?: unknown) => ({
   project_id: "project-a",
   title: "Cache consistency",
   read_revision: "a".repeat(40),
   authorization_epoch: 3,
   capabilities: ["read", "write"],
   ...(binding === undefined ? {} : { binding }),
+  ...(binding_state === undefined ? {} : { binding_state }),
 });
 
 /** The descriptor a bound project publishes: two ids and the active claim. */
@@ -677,6 +678,8 @@ describe("backup_handles", () => {
  *
  * - **present and well-formed** → decodes to exactly three fields, matched byte-for-byte
  *   against a workspace row (no normalisation, because the Host compares a realpath).
+ * - **null + state** → a statement ("no single active binding"), decoded as `null` with
+ *   `binding_state` `"none"`/`"multiple"`, never dropped.
  * - **absent** → the key is *not on the decoded object at all*. Not `undefined`, not `null`:
  *   `'binding' in row === false` is what lets a Client render an explicit `unsupported` state
  *   for an older Host instead of confusing "cannot say" with "says there is none".
@@ -733,11 +736,46 @@ describe("the active-binding descriptor on an owner catalogue row", () => {
     expect("binding" in legacy!).toBe(false);
   });
 
-  test("an explicit null is treated as absent, so a JSON round-trip cannot break the decode", () => {
-    // A Host that serialised an empty descriptor as `null` is still an older/limited Host, and
-    // the honest reading is "cannot say". This must never become a decode error.
+  test("an explicit null is decoded as null: a statement, not silence", () => {
+    // The distinction this field now carries. `null` is the Host *saying* "no single active
+    // binding"; dropping it to `undefined` (as this decoder used to) made a stated fact
+    // indistinguishable from an older Host that cannot speak, so a genuinely unbound project
+    // rendered as "this Host cannot say" and the owner's bootstrap path was unreachable.
     const [card] = decode(row(null));
-    expect("binding" in card!).toBe(false);
+    expect(card?.binding).toBeNull();
+    expect("binding" in card!).toBe(true);
+    // The discriminator is decoded beside it when present.
+    const [none] = decode(row(null, "none"));
+    expect(none?.binding).toBeNull();
+    expect(none?.binding_state).toBe("none");
+    const [several] = decode(row(null, "multiple"));
+    expect(several?.binding).toBeNull();
+    expect(several?.binding_state).toBe("multiple");
+    // `null` without the discriminator is still readable: a Host that states the fact but not its
+    // cause. The resolver reads that as "none" (see session-project.test.ts), so no state is
+    // invented here.
+    const [bare] = decode(row(null));
+    expect("binding_state" in bare!).toBe(false);
+  });
+
+  test("binding_state is closed and must agree with the binding value beside it", () => {
+    // A fourth literal would change *whether a candidate exists*, which is the difference
+    // between "no project here" and "cannot attribute one" — refused, never ignored.
+    const refused: [unknown, unknown][] = [
+      // `"active"` beside a descriptor is the *valid* pairing, so it is not in this list.
+      ["none", { ...DESCRIPTOR }],
+      ["multiple", { ...DESCRIPTOR }],
+      ["active", null],
+      ["unknown", null],
+      ["", null],
+      [7, null],
+      // Present without `binding` at all: a shape no Host emits, in either direction.
+      ["none", undefined],
+    ];
+    for (const [state, binding] of refused) {
+      expect(() => decode(binding === undefined ? { ...row(), binding_state: state } : row(binding, state)), JSON.stringify([state, binding])).toThrow(ClientFailure);
+    }
+    expect(decode(row(DESCRIPTOR, "active"))[0]?.binding_state).toBe("active");
   });
 
   test("one row's malformed descriptor refuses the whole catalogue rather than coercing it", () => {
@@ -770,6 +808,12 @@ describe("the active-binding descriptor on an owner catalogue row", () => {
     expect(decodeBindingDescriptor(DESCRIPTOR)).toEqual(DESCRIPTOR);
     expect(() => decodeBindingDescriptor({ ...DESCRIPTOR, baseline: "tree" })).toThrow(ClientFailure);
     expect(() => decodeBindingDescriptor(null)).toThrow(ClientFailure);
+    // The state decoder's own contract: it needs the binding value it is describing, because the
+    // two are only trustworthy together.
+    expect(decodeBindingState("active", DESCRIPTOR)).toBe("active");
+    expect(decodeBindingState("multiple", null)).toBe("multiple");
+    expect(() => decodeBindingState("none", DESCRIPTOR)).toThrow(ClientFailure);
+    expect(() => decodeBindingState("active", undefined)).toThrow(ClientFailure);
   });
 
   test("the owner context decodes a catalogue whose rows differ in what they can say", () => {
@@ -783,9 +827,24 @@ describe("the active-binding descriptor on an owner catalogue row", () => {
         projects: [row(DESCRIPTOR), { ...row(), project_id: "project-unbound", title: "Rebuilt" }],
       },
     });
-    expect(owner.projects.map(project => [project.project_id, "binding" in project])).toEqual([
-      ["project-a", true],
-      ["project-unbound", false],
+    expect(owner.projects.map(project => [project.project_id, "binding" in project, project.binding_state])).toEqual([
+      ["project-a", true, undefined],
+      ["project-unbound", false, undefined],
+    ]);
+    // The third state, alongside them: a project with two active bindings, which states that it
+    // cannot be attributed instead of pretending to be unbound.
+    const mixed = decodeOwner({
+      ok: true,
+      value: {
+        capabilities: ["initialize"], root_handles: ["default"], source_handles: [], destination_handles: [],
+        current_owner: { kind: "owner", ownerId: "owner-1", hostAuthorityId: "host-1" },
+        projects: [{ ...row(DESCRIPTOR, "active") }, { ...row(null, "multiple"), project_id: "project-multi" }, { ...row(), project_id: "project-unbound", binding: null, binding_state: "none" }],
+      },
+    });
+    expect(mixed.projects.map(project => [project.project_id, project.binding, project.binding_state])).toEqual([
+      ["project-a", DESCRIPTOR, "active"],
+      ["project-multi", null, "multiple"],
+      ["project-unbound", null, "none"],
     ]);
   });
 });
@@ -853,5 +912,19 @@ describe("joinWorkspace: which project is this Session's workspace", () => {
     expect(joinWorkspace(undefined, projects)).toEqual({ kind: "no_workspace" });
     // An empty catalogue on a real workspace is "nothing is bound here", not "cannot say".
     expect(joinWorkspace(workspace, [])).toEqual({ kind: "unbound" });
+  });
+
+  test("a stated-unbound row lets the join conclude unbound", () => {
+    // `binding: null` is a statement, so it must not block a verdict the way silence does.
+    const projects = decodeProjects({ ok: true, value: { projects: [{ ...row(), project_id: "project-other", binding: null, binding_state: "none" }] } });
+    expect(joinWorkspace(workspace, projects)).toEqual({ kind: "unbound" });
+  });
+
+  test("a stated-multiple row makes the join unsupported, never a confident bound", () => {
+    // The reviewer's scenario in one call: one clean match plus a project with several active
+    // bindings that might name this very workspace. Returning `bound` here would show a project
+    // the Host itself refuses with `binding_ambiguous`.
+    const projects = decodeProjects({ ok: true, value: { projects: [bound("project-a"), { ...row(null, "multiple"), project_id: "project-b" }] } });
+    expect(joinWorkspace(workspace, projects)).toEqual({ kind: "unsupported" });
   });
 });
