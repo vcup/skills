@@ -1,6 +1,6 @@
 # 配置、存储与运行管理
 
-本文件是 owner 管理和数据寿命的设计约定；受测 DSH 集合与默认版本见[版本支持与升级](../UPGRADING.md)。[命令约定](COMMANDS.md)定义模型动作，[用户旅程](USER-JOURNEYS.md)定义界面和headless操作路径。owner 操作经已认证的用户控制入口进入同一 Archive 执行器；常规客户端是 Client 管理页与 `ensemble-archive` CLI。
+本文件是 owner 管理和数据寿命的设计约定；受测 DSH 集合与默认版本见[版本支持与升级](../UPGRADING.md)。[命令约定](COMMANDS.md)定义模型动作，[用户旅程](USER-JOURNEYS.md)定义界面和headless操作路径。owner 操作经已认证的用户控制入口进入同一 Archive 执行器；常规客户端是会话内的 Client 面板与 `ensemble-archive` CLI。
 
 ## 1. 范围决定与支持组合
 

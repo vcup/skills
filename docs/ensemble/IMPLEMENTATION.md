@@ -58,9 +58,9 @@ Settings 只对 `.volatile()` 字段自动提供 live 编辑；archiveRoot 改�
 
 ## 4. Client 变更与包构建
 
-新看板按 archive document identity/revision 读取已授权的 Remote，展示目标、贡献、取舍、候选/检查和下一步，并提供原文、历史、分域阅读及更正。记录状态与 native runtime 状态用不同标签及证据来源。界面有 committed revision，不用收到一条通知就假设当前所有内容已加载；读取固定 revision，历史和当前不能拼接。
+界面是会话对话区里的一个 `conversation.view` 标签页（`id: "ensemble"`，`order: 50`），项目由会话派生（`WorkspaceView.sessionIds` → catalogue 的 `binding`/`binding_state`），不由用户挑选。四个分段 `Work | Materials | Learning | Audit` 读取已授权的 Remote：工作分段展示目标、贡献、取舍、候选/检查和下一步，资料分段给原文（固定 revision 的 bytes）与惰性预览，学习分段合并经验与分域阅读，审计分段给按对象的提交历史。记录状态与 native runtime 状态用不同标签及证据来源。界面有 committed revision，不用收到一条通知就假设当前所有内容已加载；读取固定 revision，历史和当前不能拼接。
 
-插件自有只读 resource provider/侧栏类型，编码 project、invocation、document、revision，不携带 Host path；这不是新增用户文件格式。它可沿原生 resources/useResource/slot 生命周期承载，不自己写轮询与全局cache。source file证据走原 file resource和Session权限；archive内部链接走档案对象身份。导出、迁移和环境设置属于用户动作，不能把点击一个文档当成同意写入。
+owner 操作不是分段：表头 `Owner actions ⋯` 打开一个 sheet，环境偏好账本在声明式动作表单之上，两者各有 revision 与两步文案。这是构建中实际存在的入口；此前的只读 resource provider/侧栏类型不在当前实现中，不得据此声称已交付。
 
 沿用成熟 CommonMark/GFM解析，保守语义输出；HTML/未知内容原样文本，图片不自动加载。显式HTTP(S)点击与授权source证据分别处理；不激活未知scheme、不执行命令或脚本。generated文档是可读投影，不重新解析成命令。Typed locale承担产品文案，用户内容保持原文；未知/未审/过期/部分页/权限拒绝都有明确显示。
 
@@ -78,7 +78,7 @@ A–F是技术切片，[ROADMAP](../../ROADMAP.md)统一P1–P7阶段与依赖�
 | B：确定性协调替代 | open→artifact→attempt→decision→candidate/check→next/lifecycle 的typed commands、读回与checkpoint | [替代矩阵](REPLACEMENT-MAP.md)全部现有表达可实现；unknown原文/各状态/修订不丢 |
 | C：原子版本与恢复 | Git事务、receipt、grant/binding、故障注入 | CAS、响应丢失、重启、撤销、磁盘错误、损坏版本均不误报；source Git不变化 |
 | D：学习与出版 | coaching→新例check→reflection/review/publish→lesson→下一任务检索 | 学习/保存/出版/应用各有证据；未审/反例/适用性可见；领域拆分与更正保持引用 |
-| E：真实UI与迁移 | 授权资源tab、概览/分域阅读/原文/历史、完整导入预览 | 两个项目/会话权限分离，旧目录全内容读回，失败不静默删；真实GUI完成操作 |
+| E：真实UI与迁移 | 会话标签页（`conversation.view`）、工作/资料/学习/审计四段、owner sheet、完整导入预览 | 两个项目/会话权限分离，旧目录全内容读回，失败不静默删；真实GUI完成操作 |
 | F：执行与回归 | 两个获准route与effort smoke，OMP包消费，文档同步 | actual request证据可核对，scope/preset/默认语义正确；现有OMP不回归 |
 
 B的纯领域代码和A的打包研究可分开推进，C依赖业务命令与Host能力；D复用C而不造第二存储；E并行布局可以早做，但产品完成依赖真实Archive Interface。关键缺口先收束，不通过堆更多文档或测试向量掩盖。

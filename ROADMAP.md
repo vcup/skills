@@ -14,7 +14,7 @@
 | 技术方案 | 固定 DSH 源码公共 Seam 已研究；选定 Host 外置档案、Git CAS、授权工具及 Client 方向；Host-only Loader 探针、profile 形态矩阵与容器内 confine+spawn 隔离探针已有**有界证据**；当前支持集为 rc.4 与 rc.5，默认 rc.5，见 [版本支持与升级](docs/UPGRADING.md) | 容器内隔离探针不等于真实 Host/执行世界分离；help 形态矩阵不等于完整交互或模型请求可用；崩溃恢复、真实模型请求与发布包可用仍未验证；支持集为显式枚举而非浮动范围，未来版本须经完整矩阵才可加入 |
 | 代码与分发 | 三路径内容装配、`ensemble_state` writer、OMP 独立包、`dsh-ensemble@1.0.0`（模型工具、owner Remote、CLI、Client）、Make 主入口与生产门 | 同一冻结候选已在 rc.4 与 rc.5 上通过完整发布门；未发布到 registry、未推送远端，本地候选不等于发布产物 |
 | 经验积累 | 已有演进阅读指引、人工整理的因果日志与隔离研究历史 | 临时研究库不是插件自动档案；尚未走通程序管理的审阅、出版、检索与再次应用 |
-| 验证 | 已进行非作者文档复核、引用检查；P1 内容隔离、包/Loader 证据均已通过非作者复核；列出正常例与反例 | 文档与探针可解析/可加载不证明语义正确或产品可用；R1–R30 完整验收、真实模型请求与 UI 验收仍待运行 |
+| 验证 | 已进行非作者文档复核、引用检查；P1 内容隔离、包/Loader 证据均已通过非作者复核；列出正常例与反例；Client 界面已按会话标签页重写并由组件门验证（`fd16401`、`9fcb672`、`56e8cae`、`c895684`、`d45e7cf`，17 项） | 文档与探针可解析/可加载不证明语义正确或产品可用；R1–R30 完整验收、真实模型请求仍待运行。界面侧三项仍未证：真实 Host 的标签条（定位、固定/More 折叠）、`verify-auth.ts` 在重写后的 Client 上未执行、首次打开约 0.65–1.0 s 的空白竞态未定位 |
 
 实施按已统一的身份、权限和版本约定分工，先验证P1真实组合，再扩展协调、学习与UI。各阶段分别依据实际组合、表达覆盖、失败恢复和完整用户路径的证据推进。
 
@@ -131,6 +131,8 @@ Lead 能检索本地角色偏好、检查可用性并选择成员 provider/model
 
 ### P5：补齐用户可操作的完整产品表面
 
+**已交付的界面部分**（不再是计划项）：Client 由侧栏图标加主面板改为会话对话区里的一个 `conversation.view` 标签页（`id: "ensemble"`，`order: 50`），项目由会话派生而非挑选（`fd16401`、`8637899`、`c00ca9b`），四个分段与 owner sheet 落地（`c895684`），目录新增 `binding`/`binding_state` 与派生状态（`18294d7`、`f10c636`），环境偏好账本回到 sheet（`adcae95`、`4ac4692`），token/组件层分离（`2b4c549`），组件门改判并跑到 17 项（`56e8cae`、`d45e7cf`）。仍未证的三项不随本段关闭：真实 Host 的标签条（定位、固定与 More 折叠）、`verify-auth.ts` 在重写后的 Client 上执行、首次打开约 0.65–1.0 s 的空白竞态。迁移、导入与导出仍按本节其余条件推进。
+
 实现配置/绑定/重绑/撤销/接管等 owner 管理入口，包括文档承诺的 headless 使用路径；只读 Client 展示当前状态、贡献、候选/验证、原文、历史、草稿、分域阅读、经验及更正。区分原生运行状态与协调判断，处理权限变化、版本切换、部分内容、重连及卸载。保持保守 Markdown、授权证据链接及 typed locale。
 
 迁移先 inventory/预览，再授权导入；保留原文、逻辑目录、未知字段、相对链接信息、附件/digest和来源，不把解析推断变成历史事实。处理读取期间源变化、重复导入与失败重试，所有缺口可见。导出当前/历史文档与资料须明确范围、版本和目的地，不能隐式覆盖源内容或回流为真源。
@@ -170,7 +172,7 @@ Lead 能检索本地角色偏好、检查可用性并选择成员 provider/model
 | C09 | 候选版本、验证证据、旧观察适用性与来源区分 | [正常行为](docs/ensemble/DOMAIN-MODEL.md#2-一次交付的正常行为) | P3 / P7 | Coordination/DSH Adapter维护者；旧检查不伪作新执行 |
 | C10 | 反思起草、审阅、出版、更正、原文保留 | [反思出版](docs/ensemble/DOMAIN-MODEL.md#6-反思出版与修订)、[阅读指引](skills/ensemble/EVOLUTION-TEMPLATE.md) | P4 / P7 | Learning维护者与独立编辑审阅者；draft revision变化、误导主张及更正 |
 | C11 | 概览与分域精读、跨域引用、经验检索/应用/失效 | [知识复用](docs/ensemble/DOMAIN-MODEL.md#7-分域精读与经验检索) | P4、P5 / P7 | Learning/Client维护者；下一任务应用、适用反例与迁移后链接 |
-| C12 | 授权看板、原文/历史/证据/阅读视图及管理入口 | [Client设计](docs/ensemble/IMPLEMENTATION.md#4-client-变更与包构建) | P1最小、P5全量 / P7 | Client/Remote维护者；真实GUI、撤权/重连、headless管理 |
+| C12 | 授权看板、原文/历史/证据/阅读视图及管理入口 | [Client设计](docs/ensemble/IMPLEMENTATION.md#4-client-变更与包构建) | P1最小、P5全量 / P7 | Client/Remote维护者；真实GUI、撤权/重连、headless管理。会话标签页与四分段已交付（`fd16401`、`c895684`），组件门 17 项通过（`56e8cae`、`d45e7cf`）；真实 Host 标签条、`verify-auth.ts` 与首次打开竞态仍待证 |
 | C13 | 旧资料导入、预览、重复检测、缺口报告与显式导出 | [迁移约定](docs/ensemble/ARCHIVE-DESIGN.md#7-迁移导出与长期演进) | P5 / P7 | Migration维护者；全清单与字节核对、源变化、坏链接、导出读回 |
 | C14 | schema升级、备份恢复、换根/换机、诊断与卸载保留 | [长期演进](docs/ensemble/ARCHIVE-DESIGN.md#7-迁移导出与长期演进) | P0闭合、P6 / P7 | Archive维护者；干净环境恢复及失败演练，不靠未备份的原库 |
 | C15 | 支持范围、性能/预算、独立发布产物及各路径使用维护文档 | [实施门槛](docs/ensemble/IMPLEMENTATION.md)、[内容归属](docs/ensemble/DISTRIBUTION.md#4-参考内容与链接也属于产物) | P1起、P6 / P7 | 发布维护者和非作者验收者；目标组合、负载、产物闭包、跨路径与私有内容排除 |

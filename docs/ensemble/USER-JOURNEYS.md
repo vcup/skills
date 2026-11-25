@@ -1,6 +1,6 @@
 # 用户旅程与界面交接
 
-以下是DSH托管模式的设计走读，动作与字段以[命令约定](COMMANDS.md)及[运行管理](OPERATIONS.md)为准。已可使用的OMP入口见[OMP指南](../../adapters/omp/README.md)。owner管理在Web配置页和认证headless控制端提供同一组操作；模型命令负责工作和学习内容。
+以下是DSH托管模式的设计走读，动作与字段以[命令约定](COMMANDS.md)及[运行管理](OPERATIONS.md)为准。已可使用的OMP入口见[OMP指南](../../adapters/omp/README.md)。owner管理在会话内的 Client 面板与认证headless控制端提供同一组操作；模型命令负责工作和学习内容。
 
 ## 1. 新项目：从绑定到交付
 
@@ -76,24 +76,24 @@
 
 ## 5. 信息结构与交互
 
-侧栏有一个 `sidebar.panellist` 图标（`order: 30`，标题 “Ensemble”），点开是主面板，标签顺序与随包界面一致：
+界面是会话对话区里的一个 **`conversation.view` 标签页**（`id: "ensemble"`，`order: 50`），与 Chat、Trajectory 并列，不再是侧栏图标加主面板。**项目由会话派生，不由用户挑选**：`sessionId` → 原生 Workspace（`WorkspaceView.sessionIds` 的成员关系）→ catalogue 中 `binding.native_workspace_ref` 等于该 Workspace 的项目。路径字符串不是身份，不参与连接。标签页内部：
 
 ```text
-Ensemble
-├─ 当前工作 → 目标/覆盖 → 尝试与贡献 → 候选/检查 → 下一步
-├─ 资料 → 摘要列表 → 原文/附件 → 版本与来源
-├─ 阅读 → 概览 → 领域 → 条目 → 审阅/更正与证据
-├─ 经验 → 适用性过滤 → 建议与限制 → 应用/反例
-├─ 历史 → 固定快照的对象历史与提交引用
-├─ 项目与授权（owner） → 根/世界映射、授权、接管、诊断
-└─ 管理维护（owner） → 环境偏好、导入预览、导出、备份/恢复、复制
+Ensemble（派生项目名）
+├─ 工作 → 调用列表（状态/标题/身份/对象版本/目标摘录）→ 检查点 → 尝试/贡献/检查时间线 → 决定（只读）
+├─ 资料 → 产物列表 → 原文（固定 revision 的 bytes）或惰性文本预览
+├─ 学习 → 经验（适用性过滤）| 阅读（按领域）两段共用一张主列表
+├─ 审计 → 按对象读取的已提交历史，含提交引用
+└─ Owner actions ⋯（表头）→ 环境偏好账本 → 声明式 owner 动作表单
 ```
 
-**还没有任何项目时**，`项目与授权` 直接给出初始化表单（`expected_revision: absent`），这就是第一个 owner 动作的入口；其余标签提示尚未选择项目。**环境偏好位于 `管理维护` 之内**，不是独立标签。
+四个分段是一个带标签的 radiogroup（`Work | Materials | Learning | Audit`），映射控制器的 `work` / `materials` / `reading` / `history` 视图；经验与阅读是同一列表的两个 scope，都无需输入标识即可开始。**owner 操作不是分段**，而是表头 `Owner actions ⋯` 打开的 sheet，环境偏好账本位于项目动作表单**之上**：它有自己的 ledger revision、自己的两步文案（`Review environment change` / `Submit reviewed environment change`），保存与已应用分开陈述，apply 不带 `project_id`。
 
-当前工作、资料、阅读、经验与历史是固定快照的只读查询（分页）；创建或修改通过模型命令或明确的 owner 管理操作。owner 写入面是 `项目与授权` 与 `管理维护`，两者都是 表单 → 预览 → 提交 的 revision 绑定流程。按钮展示具体目标、revision和影响范围；绑定、授权、导入及恢复在提交前给差异预览。headless返回同样的预览记录与operation id，再提交明确动作，无需浏览器会话也能完成管理。
+**派生结果决定正文**，每种状态一句话加一个恢复动作：`no-workspace`（没有注册表行认领本会话）、`unbound`（catalogue 明说该 Workspace 没有单一活动绑定；owner 得到初始化表单，`expected_revision: absent`，非 owner 只看到同一结论）、`ambiguous`（多个项目明确认领，唯一合法的选择器）、`unsupported`（`no-catalogue`、`unreadable`、`host-cannot-say`、`unattributable-candidate`——最后一项指某项目声明其绑定为多个，Host 会答 `binding_ambiguous`，客户端不得答 `bound`）。
 
-每个文档页固定project、对象版本和archive read_revision，面包屑可返回其invocation/domain。贡献旁分开显示“已返回/已采纳/检查结果”；原生运行状态附观察时点。证据点击走对应授权资源，归档内链接不用任意Host路径。草稿默认有可见标识，更正/争议展示在当前正文顶部，历史页显示当时状态并提供当前更正入口。
+工作、资料、学习与审计都是固定快照的只读查询（分页）；创建或修改通过模型命令或明确的 owner 管理操作。owner 写入面是 表单 → 预览 → 提交 的 revision 绑定流程：预览冻结一个 snapshot 的 expected revision，提交携带同一个 operation id，异议写结果要求先读收据；观察到的 revision 已前进时提交禁用并说明原因，预览仍可读。按钮展示具体目标、revision和影响范围；绑定、授权、导入及恢复在提交前给差异预览。headless返回同样的预览记录与operation id，再提交明确动作，无需浏览器会话也能完成管理。
+
+**本构建尚未包含**下列设计项，界面没有它们，也不以空壳冒充：独立文档页与面包屑（记录详情在检查器内）、授权的只读 resource 视图、正文内的更正/争议标记位。贡献旁分开显示“已返回/已采纳/检查结果”，原生运行状态附观察时点；归档内链接不使用任意 Host 路径，预览不执行 HTML、不自动加载外部图片。
 
 | 视图状态 | 展示和操作 |
 |---|---|

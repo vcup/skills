@@ -10,6 +10,8 @@
 
 冻结候选在同一 engineering bytes 上，完整 `release-check` 在 **DSH `0.2.2-rc.4` 与 `0.2.2-rc.5` 两个 Linux 安装上均 exit 0**；两次运行都实际执行了跨容器 source 门，浏览器门（`auth-ui-check`、`fresh-journey-check`）在各自版本上真实跑过。这证明的是**该候选在那两个受测发行版上的完整门范围**，不是公开发布，也不覆盖第 7 节的边界。
 
+**Client 在此之后被重写为会话内的 `conversation.view` 标签页**（`fd16401`），项目改为由会话派生；组件门随之改判并重跑（`client-check`，17 项，见 §4）。因此上面的整门结论**不再覆盖当前 Client 字节**：`auth-ui-check` 与 `fresh-journey-check` 的浏览器阶段尚未针对重写后的界面重新驱动，真实 Host 标签条（定位、固定与 More 折叠）与 `verify-auth.ts` 的执行仍属未证项。
+
 **本文件不携带逐次运行结论。** 每个门的权威结果是它自己的退出码：在冻结候选上运行本文[第 4 节](#4-验证门)的命令即可得到当时的答案。写进文档的只有稳定事实——包身份、受测集合、门覆盖什么、以及哪些事情没有被证明。
 
 | 稳定结论 | 依据 | 不能据此声称 |
@@ -102,7 +104,7 @@ Make 是唯一验证入口。门（`*-check`）只在所有必需检查真实运
 | `test` | 全部单元与集成测试，含领域、存储、原生、维护、环境、Client 控制器 | bun |
 | `host-check` | Host 入口类型 + 真实 Loader 加载已安装包 | `INSTALL_DIR` + 该目录内已安装候选包 |
 | `product-check` | 标准安装候选 tarball 后：真实 AgentLoop 工具写入、已认证 owner Remote、随包 CLI | `INSTALL_DIR`、已构建候选 |
-| `client-check` | 打包的 Client factory 在真实浏览器、官方 renderer 与 SlotRegistry 中运行 | 追加 `BROWSER`、`SLOTS` |
+| `client-check` | 打包的 Client factory 在真实浏览器、官方 renderer 与 SlotRegistry 中运行；fixture 自带替代标签条，故证明插件贡献与面板行为，不证明 Host 原生界面 | 追加 `BROWSER`、`SLOTS` |
 | `maintenance-check` | 引擎回归：导入导出、备份、恢复、迁移、迁移位置、复制、受批准清除 | `INSTALL_DIR` |
 | `maintenance-live-check` | 已安装产品经随包 CLI 对真实 Host 的维护实跑（发布门用的是这个） | `INSTALL_DIR`、`PACKAGE` |
 | `replica-acceptance-check` | 独立复制的 typed 反例（真实已认证 HTTP） | `INSTALL_DIR` |
@@ -162,7 +164,7 @@ Make 是唯一验证入口。门（`*-check`）只在所有必需检查真实运
 | C09 候选版本、验证证据、适用性、来源 | `product-check` 的 `core` phase 记录 candidate 与 check；`selection-check` 区分 requested/created/actual | **测不到**：旧观察复用的"适用性"是人工判断，不是门 |
 | C10 反思草稿/审阅/出版/更正、原文保留 | `product-check` 的 `learning` phase（`runLearningJourney`：coaching→reflection→非作者审阅→出版→更正） | **测不到**：出版后的教学迁移效果 |
 | C11 概览与分域阅读、跨域引用、经验检索/失效 | `learning` phase 内的 reading/lesson 查询；`test` 中的 projection/query 套件 | **测不到**：检索质量无 benchmark |
-| C12 授权看板、原文/历史/证据、管理入口 | `client-check`（组件级：打包 factory 在真实浏览器+官方 renderer 渲染）；`auth-ui-check`（真实 Host 发 cookie、真实浏览器写入、停 cookie 后失管理）；`fresh-journey-check`（新 Host 经 UI 建 Workspace 并 `initialize`/`bind`） | **测不到**：完整界面"全部路径"没有单一门；`auth-ui-check` 覆盖它自己断言的组合流程 |
+| C12 授权看板、原文/历史/证据、阅读视图及管理入口 | `client-check`（组件级：打包 factory 在真实浏览器+官方 renderer 渲染会话标签页，17 项检查）；`auth-ui-check`（真实 Host 发 cookie、真实浏览器写入、停 cookie 后失管理）；`fresh-journey-check`（新 Host 经 UI 建 Workspace 并 `initialize`/`bind`） | **测不到**：完整界面"全部路径"没有单一门；`auth-ui-check` 覆盖它自己断言的组合流程，且其浏览器阶段仍在按重写前的界面锚点驱动，未在会话标签页上执行过 |
 | C13 导入、预览、去重、缺口报告、显式导出 | `maintenance-live-check`（随包 CLI 对真实 Host）；`maintenance-check` 引擎侧的 transfer 用例 | 无：门已覆盖 |
 | C14 schema 升级、备份恢复、换根、诊断、卸载保留 | `maintenance-live-check`（含 relocate、restore 激活、uninstall-retain）；`maintenance-check` 引擎回归 | 无：门已覆盖 |
 | C15 支持范围、预算、产物、各路径文档 | `matrix-check`（清单声明 vs 维护声明）；`cli-check`（两发行版新 profile 安装/运行/卸载）；`package-check`；`docs` | **未授权**：发布与远端地址，不是缺 feature |
