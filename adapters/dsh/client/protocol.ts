@@ -84,11 +84,11 @@ export function unwrap(value: unknown): Record<string, unknown> {
  * 2. **Both identifiers non-empty strings.** A descriptor missing either cannot be matched
  *    against a workspace, so accepting it would produce a row that looks joinable and never
  *    joins. Refuse the row instead of repairing it.
- * 3. **`active` must be the literal `true`.** The Host omits the whole descriptor when no
- *    *single* binding is active, so a present descriptor already asserts "active". Accepting
- *    `false` would create a fourth state — a descriptor that describes a binding the Host
- *    just said does not map anything — and would tempt a caller to attribute the project
- *    anyway. Absence, not `false`, is how "not bound" is said.
+ * 3. **`active` must be the literal `true`.** The Host sends `null` — not a descriptor — when
+ *    no *single* binding is active, so a present descriptor already asserts "active".
+ *    Accepting `false` would create a fourth state — a descriptor that describes a binding
+ *    the Host just said does not map anything — and would tempt a caller to attribute the
+ *    project anyway. `null`, not `false`, is how "no single binding" is said.
  * 4. No trimming or normalisation. These are opaque host-scoped identifiers and a realpath
  *    address that the Host compares byte-for-byte; "normalising" one would make it match
  *    nothing.
@@ -133,25 +133,50 @@ export function decodeProjects(response: unknown): readonly ProjectCard[] {
     return { project_id: item.project_id, title: item.title, read_revision: item.read_revision,
       authorization_epoch: Number(item.authorization_epoch), capabilities: [...item.capabilities], paused: item.paused === true,
       ...(item.binding_id === undefined ? {} : { binding_id: item.binding_id }),
-      // Same compatibility rule as `deployment`/`handles` on the owner context: absent is a
-      // supported state (an older Host that never published a binding descriptor), and the
-      // key is then left **off** the decoded object rather than set to `undefined` or `null`.
-      // The three states are different facts the tab must render differently, and collapsing
-      // them would be the bug:
-      //   - key absent          → this Host cannot say; show `unsupported`, never guess.
-      //   - descriptor present  → this project is bound to that workspace; join on it.
-      //   - (no third state)    → "no single active binding" is also absence, by the Host's
-      //                           own rule, because a second one would be `binding_ambiguous`.
+      // Three states, and they are three different facts — collapsing any two is the bug:
+      //   - **descriptor**      → this project's one active binding names that Workspace.
+      //   - **literal `null`**  → the Host *states* it has no single active binding. This is a
+      //                           statement ("none here"), so the join may conclude `unbound`
+      //                           instead of pleading an old Host. It is decoded as `null`, not
+      //                           dropped to `undefined`: a caller must be able to tell a
+      //                           statement from silence.
+      //   - **key absent**      → a Host older than the field: it *cannot say*. Only this is
+      //                           `unsupported`, and the key is left off the decoded object
+      //                           rather than set to `undefined`.
       //
-      // The asymmetry is deliberate: **absent** is the ordinary state of an older Host or an
-      // unbound project and never fails; **malformed** fails the whole row, and therefore the
-      // catalogue, because it means this Host is corrupt rather than old. Downgrading corrupt
-      // to absent would hide a real Host fault behind an "older Host" message, and repairing
-      // the row here would point a tab at a project this Host never named.
-      // Absence must never *fail* the decode: `binding_id`-era Hosts are still readable, and
-      // the whole catalogue (every other project, every other read) has to survive.
-      ...(item.binding === undefined || item.binding === null ? {} : { binding: decodeBindingDescriptor(item.binding) }) };
+      // The asymmetry with a **malformed** value is deliberate: absent is the ordinary state
+      // of an older Host and never fails, while malformed fails the whole catalogue, because
+      // it means this Host is corrupt rather than old. Downgrading corrupt to absent would
+      // hide a real Host fault behind an "older Host" message, and repairing the row here
+      // would point a tab at a project this Host never named.
+      ...(item.binding === undefined ? {} : { binding: item.binding === null ? null : decodeBindingDescriptor(item.binding) }),
+      // The discriminator that keeps `binding: null` from being ambiguous between "none" and
+      // "several". Closed and consistent with `binding`, because the two together decide
+      // whether a project is a candidate this Client cannot attribute:
+      //   - `"active"` must carry the descriptor, `"none"`/`"multiple"` must carry `null`;
+      //   - present without `binding` is a shape no Host emits, so it is refused rather than
+      //     guessed at;
+      //   - absent is allowed beside `null` (a Host that states "no single binding" without
+      //     the discriminator yet); the resolver then reads `null` as `"none"`.
+      ...(item.binding_state === undefined ? {} : { binding_state: decodeBindingState(item.binding_state, item.binding) }) };
   });
+}
+/**
+ * Decode `binding_state`, closed and consistent with the `binding` value beside it.
+ *
+ * A fourth state would change *whether a candidate exists* — the difference between a tab
+ * saying "no project of this session's" and "this Host cannot attribute one" — so an unknown
+ * literal is refused rather than ignored, and a state that contradicts its `binding` value is
+ * refused rather than reconciled.
+ * @param value - the `binding_state` field of one catalogue row.
+ * @param binding - the raw `binding` value from the same row, for the consistency check.
+ * @returns the decoded state.
+ */
+export function decodeBindingState(value: unknown, binding: unknown): "active" | "none" | "multiple" {
+  if (binding === undefined) return invalid();
+  if (value === "active") { if (binding === null) return invalid(); return "active"; }
+  if (value === "none" || value === "multiple") { if (binding !== null) return invalid(); return value; }
+  return invalid();
 }
 /**
  * The workspace facts the join needs, as the native registry reports them.
@@ -193,9 +218,13 @@ export type WorkspaceJoin =
   | { readonly kind: "bound"; readonly project: ProjectCard; readonly binding: ProjectBindingDescriptor }
   /** No Session workspace, so there is nothing to join. */
   | { readonly kind: "no_workspace" }
-  /** Every row decoded, but at least one cannot say — the Host is too old for this join. */
+  /**
+   * At least one row cannot be dismissed: a pre-descriptor row (`binding` absent) says
+   * nothing, and a `binding_state: "multiple"` row says it has several active bindings but
+   * not which Workspaces they name. Either could be this workspace's project.
+   */
   | { readonly kind: "unsupported" }
-  /** No project names this workspace. */
+  /** Every row spoke, and no project names this workspace. */
   | { readonly kind: "unbound" }
   /** More than one project names this workspace: the Host would answer `binding_ambiguous`. */
   | { readonly kind: "ambiguous"; readonly projects: readonly ProjectCard[] };
@@ -203,9 +232,12 @@ export type WorkspaceJoin =
 export function joinWorkspace(workspace: JoinWorkspace | undefined, projects: readonly ProjectCard[]): WorkspaceJoin {
   if (workspace === undefined) return { kind: "no_workspace" };
   // `unsupported` is reported before any match on purpose. A partially-capable catalogue could
-  // contain the real binding in an unreadable row, so a "unbound" verdict drawn from rows that
-  // cannot speak would be a claim this Client is not entitled to make.
-  if (projects.some(project => project.binding === undefined)) return { kind: "unsupported" };
+  // contain the real binding in a row that cannot speak (absent = an older Host) or in a row
+  // that says "several bindings" without naming their workspaces, so a `bound` or `unbound`
+  // verdict drawn from the other rows would be a claim this Client is not entitled to make.
+  // `binding: null` is *not* such a row: it is a statement ("no single active binding"), and
+  // only that statement can support `unbound`/`bound` here.
+  if (projects.some(project => project.binding === undefined || project.binding_state === "multiple")) return { kind: "unsupported" };
   const matches = projects.filter(project => project.binding?.native_workspace_ref === workspace.workspaceId);
   if (matches.length === 0) return { kind: "unbound" };
   if (matches.length > 1) return { kind: "ambiguous", projects: matches };

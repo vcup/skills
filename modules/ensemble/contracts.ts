@@ -905,11 +905,10 @@ export type Query = {
  * workspace?". So the row carries the claim, not the mapping.
  *
  * `active` is the literal `true` on purpose. A descriptor only ever describes an **active**
- * binding: the store projects one when exactly one binding is active, and omits the field
- * entirely otherwise (zero active bindings, or several). Encoding "not active" as `false`
- * here would invent a fourth state the joining reader cannot act on, and would tempt a
- * caller to attribute a project by a binding that no longer maps anything. Absence is the
- * honest, documented way to say "this row names no single active binding".
+ * binding: the store projects one when exactly one binding is active, and says `binding: null`
+ * otherwise (zero active bindings, or several). Encoding "not active" as `false` here would
+ * invent a fourth state the joining reader cannot act on, and would tempt a caller to
+ * attribute a project by a binding that no longer maps anything.
  *
  * Wire casing follows the other project-row fields (`project_id`, `read_revision`,
  * `binding_id`), because `ProjectSummary` *is* the wire row rather than a domain record.
@@ -919,6 +918,16 @@ export interface ProjectBindingDescriptor {
     readonly canonical_address: string;
     readonly active: true;
 }
+/**
+ * Why a project row has no single active binding, when it says so explicitly.
+ *
+ * `"active"` accompanies a descriptor; `"none"` and `"multiple"` accompany `binding: null`.
+ * The distinction is the whole reason this field exists: zero active bindings is a project
+ * nobody may address by workspace, while several is the state `Store.resolve`/`readTarget`
+ * refuse as `binding_ambiguous`. A reader that could only see "no descriptor" would fold the
+ * second into the first and confidently show a different project.
+ */
+export type ProjectBindingState = "active" | "none" | "multiple";
 export interface ProjectSummary {
     readonly project_id: ProjectId;
     readonly title: string;
@@ -927,14 +936,37 @@ export interface ProjectSummary {
     readonly capabilities: readonly string[];
     readonly binding_id?: string;
     /**
-     * The active binding's descriptor, or absent when this project has no *single* active one.
+     * This project's attribution to one native Workspace — three states, not two.
      *
-     * Additive and absent-tolerant: a Host built before this field existed sends nothing and
-     * every read still decodes. A Client must therefore treat absence as "this Host cannot
-     * say which workspace this project is bound to" — a distinct state from "bound to a
-     * different workspace", and never a reason to guess from a path or a title.
+     * 1. **A descriptor** — exactly one active binding names this Workspace; join on it.
+     * 2. **`null`** — the Host says this project has *no single* active binding (none, or
+     *    several: see `binding_state`). This is a **statement**, and it is the statement a
+     *    Client must render as "no project of this session's" rather than as a refusal to
+     *    answer. Without it, a genuinely unbound project was indistinguishable from an older
+     *    Host and the tab showed "this Host cannot say" over an owner's bootstrap path.
+     * 3. **Absent** — this Host predates the field: **ignorance**, not a statement. A Client
+     *    must treat absence as "this Host cannot say which workspace this project is bound to",
+     *    which is a different state from "says there is none", and never a reason to guess
+     *    from a path or a title.
+     *
+     * Additive and absent-tolerant in both directions: older Hosts omit it and every read
+     * decodes; older Clients ignore it.
      */
-    readonly binding?: ProjectBindingDescriptor;
+    readonly binding?: ProjectBindingDescriptor | null;
+    /**
+     * Which of the three `binding` states this row is in, so `binding: null` is not ambiguous
+     * between "none" and "several".
+     *
+     * The place it changes an answer: several active bindings on *another* project, one of
+     * them naming this session's Workspace, would otherwise be invisible — the row would read
+     * as "no single binding elsewhere" and the tab would confidently show a second project
+     * that the Host itself refuses with `binding_ambiguous`. With this field the Client can
+     * see that such a candidate exists and declines to attribute a different project
+     * confidently.
+     *
+     * Same rules as `binding`: absent on an older Host, present ⇒ one of the three literals.
+     */
+    readonly binding_state?: ProjectBindingState;
 }
 export interface ReadPage<T = QueryItem> {
     readonly project_id: ProjectId;

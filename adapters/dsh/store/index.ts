@@ -36,24 +36,32 @@ function requestDigest(command:unknown):string{return digest(canonicalJson(comma
  * making "this Session's Workspace, therefore this project" unanswerable from the browser,
  * which is the one join the session-scoped tab needs.
  *
- * The rule is **exactly one active binding or nothing**, deliberately not
+ * The rule is **exactly one active binding, or an explicit statement**, deliberately not
  * `find(b => b.active)`. Zero active bindings means the project is unbound (a rebuild
  * publishes `bindings: []`); several means the project is genuinely `binding_ambiguous`
  * (`readTarget` refuses it). Both are states the reader must *see*, so the row claims neither
  * a binding nor a guess: picking the first of two would silently attribute a project to one
  * of two workspaces, which is exactly the silent choice this must not make.
  *
+ * Both non-single states are now **stated**: `binding: null` plus `binding_state`. Omitting the
+ * field instead (as this used to) made "no single binding" indistinguishable on the wire from
+ * "this Host is too old to say", so a genuinely unbound project rendered as "this Host cannot
+ * say" - hiding the owner's bootstrap path - and a project with two active bindings, one naming
+ * the reader's Workspace, disappeared from the join entirely, so the reader confidently showed
+ * a *different* project while the Host would refuse with `binding_ambiguous`.
+ *
  * Only the three facts a join needs. `worldIdentity`, `nativeSessionRef` and `baseline` stay
  * Host-side: `nativeSessionRef` names a Session, and this row is readable by any owner, so
  * republishing it would widen a projection for no reader's need.
  * @param snapshot - the project's current authorized snapshot.
- * @returns the descriptor field, or an empty object when no single binding is active.
+ * @returns the descriptor with `"active"`, or `binding: null` with `"none"`/`"multiple"`.
  */
-export function catalogueBinding(snapshot:C.Snapshot):{readonly binding?:C.ProjectBindingDescriptor}{
+export function catalogueBinding(snapshot:C.Snapshot):{readonly binding:C.ProjectBindingDescriptor|null;readonly binding_state:C.ProjectBindingState}{
  const active=snapshot.bindings.filter(b=>b.active);
- if(active.length!==1)return {};
+ if(active.length===0)return {binding:null,binding_state:"none"};
+ if(active.length>1)return {binding:null,binding_state:"multiple"};
  const binding=active[0]!;
- return {binding:{native_workspace_ref:binding.nativeWorkspaceRef,canonical_address:binding.canonicalAddress,active:true}};
+ return {binding:{native_workspace_ref:binding.nativeWorkspaceRef,canonical_address:binding.canonicalAddress,active:true},binding_state:"active"};
 }
 function withoutRevision(snapshot:C.Snapshot):Omit<C.Snapshot,"revision"|"objectHistory">{const {revision:_r,objectHistory:_h,...stored}=snapshot;return stored;}
 function ensureSize(value:unknown,limit:number):void{if(encoder.encode(JSON.stringify(value)).length>limit)throw new StoreFault("budget_exceeded","complete request/response exceeds the configured UTF-8 byte budget");}
