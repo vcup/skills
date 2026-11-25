@@ -1,17 +1,20 @@
 import type { Context } from "@deepseek-ai/cordis";
 import type {} from "@deepseek-ai/dsh-client-ui-renderer/client";
 import type {} from "@deepseek-ai/dsh-client-ui-layout/client";
-import type {} from "@deepseek-ai/dsh-client-ui-sidebar/client";
 import type {} from "@deepseek-ai/dsh-client-locale/client";
+// Type-only: declares `conversation.view` in SlotMap so this registration is checked against the
+// published contract instead of a cast. The runtime never loads it (see meta.ts).
+import type {} from "@deepseek-ai/dsh-client-ui-conversation/lib/types/client/index.d.ts";
 import type { ConnectionHandle } from "@deepseek-ai/dsh-client-connection/client";
 import type {} from "@deepseek-ai/dsh-api-gateway/client";
-import { WorkspaceController } from "./controller.ts";
 import { archiveRemote } from "./remote.ts";
 import type { ArchiveRemote } from "./protocol.ts";
-import { Workspace, EnsembleIcon, type WorkspaceInjected } from "./workspace.tsx";
+import { Workspace, type WorkspaceInjected } from "./workspace.tsx";
 import { en, zh, NS, type LocaleKey } from "./locales.ts";
 import { workspaceChoices, type WorkspaceRegistry } from "./workspaces.ts";
 import { observeWorkspaces, type RegistryContext } from "./registry-seam.ts";
+import { PaneSessions } from "./panel/session-source.ts";
+import { resolveSessionProject } from "./session-project.ts";
 
 declare module "@deepseek-ai/dsh-client-ui-slots" {
   interface LocaleNamespaceMap { "ensemble.workspace": LocaleKey; }
@@ -51,60 +54,93 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
 }
 
 /**
- * The Client's own composition: dictionaries, the keyed main page, the sidebar
- * entry, connection-driven state and unload cleanup.
+ * The raw registry rows, read straight off the service.
+ *
+ * The controller's published `workspaces` value carries only the picker shape
+ * `{workspace_id, title, path}` — it drops `sessionIds`, which is the one field project
+ * derivation is allowed to trust (recon-session.md §1c, session-project.ts). So the pane needs
+ * the rows themselves, from the same service and the same deferred scope.
+ * @param registry - the native registry service, or undefined when not composed.
+ * @returns the rows as the registry holds them, or an empty list.
+ */
+function registryRows(registry: WorkspaceRegistry | undefined): readonly unknown[] {
+  if (registry === undefined || typeof registry.list?.getSnapshot !== "function") return [];
+  const snapshot = registry.list.getSnapshot();
+  return Array.isArray(snapshot.items) ? snapshot.items : [];
+}
+
+/**
+ * The Client's own composition: dictionaries, the conversation-tab contribution, connection
+ * driven state and unload cleanup.
  * @param ctx - context that has `remote.ensembleArchive` injected.
  * @param remote - the mounted owner Remote.
  * @returns the disposer that releases everything this composition registered.
  */
 function compose(ctx: Context, remote: ArchiveRemote): () => Promise<void> {
   const connection = ctx.get("connection") as ConnectionHandle | undefined;
-  const controller = new WorkspaceController(remote);
+  const sessions = new PaneSessions(remote);
   const disposers: (() => void)[] = [];
   // The native Workspace registry arrives on the framework's schedule, not ours.
   //
-  // `dsh-api-workspace-controller` publishes the `workspaces` service only after it has
-  // mounted `remote.workspace` (`src/client/service.ts:126`, inject
-  // `['remote','remote.workspace']`), so on a fresh Host it can apply *after* this plugin.
-  // A single `ctx.get("workspaces")` therefore captures `undefined` forever and the picker
-  // reports "registry not available" even though the Host has one. The shipped
-  // `dsh-client-ui-sidebar-browser` solves exactly this with the deferred
+  // `dsh-api-workspace-controller` publishes the `workspaces` service only after it has mounted
+  // `remote.workspace` (`src/client/service.ts:126`, inject `['remote','remote.workspace']`), so
+  // on a fresh Host it can apply *after* this plugin. A single `ctx.get("workspaces")` therefore
+  // captures `undefined` forever and the pane would report "no workspace yet" on a Host that has
+  // one. The shipped `dsh-client-ui-sidebar-browser` solves exactly this with the deferred
   // `ctx.inject(['workspaces'], scope => …)` form, which runs when the service *arrives*,
   // re-runs when it is replaced, and disposes when it is unloaded. This stays an *optional*
-  // child scope rather than a module-level `inject` entry, so a Host that composes no
-  // registry still activates the plugin and shows its explicit "registry not available"
-  // notice. The `refreshProjects` link matters: the arrival has to reach the controller so
-  // the panel re-renders and re-evaluates the slot's `inject()` thunk.
+  // child scope rather than a module-level `inject` entry, so a Host that composes no registry
+  // still activates the plugin and renders its explicit "no workspace yet" state.
+  //
+  // ONE feeder, then fanned out: `PaneSessions` pushes the picker value into every live
+  // controller, and the same read feeds the derivation rows. `observeWorkspaces` is the single
+  // subscriber for the choices — a second subscriber calling `setWorkspaces` would flap them.
   const registryState: { current?: WorkspaceRegistry } = {};
   const registryScope = ctx.inject(["workspaces"], (scope) => {
     registryState.current = (scope as unknown as { workspaces?: WorkspaceRegistry }).workspaces;
-    const registry = registryState.current;
-    const subscribed = registry !== undefined && typeof registry.list?.subscribe === "function"
-      ? registry.list.subscribe(() => { void controller.refreshProjects(); })
-      : undefined;
-    void controller.refreshProjects();
-    return () => { registryState.current = undefined; subscribed?.(); };
+    const publishRows = (): void => { sessions.setRegistry(registryRows(registryState.current)); };
+    publishRows();
+    // A *second* subscriber on the same list, reading only the rows: `observeWorkspaces` below is
+    // the single feeder for the picker-shaped choices, and two writers of that value would flap
+    // it. Rows and choices are different projections of one snapshot, so neither can contradict
+    // the other, and a registry that arrives late still reaches the derivation.
+    const list = registryState.current?.list;
+    const unsubscribe = typeof list?.subscribe === "function" ? list.subscribe(publishRows) : undefined;
+    return () => { unsubscribe?.(); registryState.current = undefined; publishRows(); };
   });
-  // Publish the choices into the controller's observable state so the panel re-renders when
-  // the registry arrives or its list changes, instead of freezing the value computed at
-  // registration time.
-  disposers.push(observeWorkspaces(ctx as unknown as RegistryContext, value => controller.setWorkspaces(value)));
-  // `ctx.inject` returns a Fiber (awaitable, and disposable), not a plain disposer.
   disposers.push(() => { void registryScope.dispose(); });
-  const choices = (): ReturnType<typeof workspaceChoices> => workspaceChoices(registryState.current);
-  const t = ctx.locale.register(NS, { en, zh });
-  disposers.push(t);
-  const translate = ctx.locale.bind(NS);
-  disposers.push(ctx.slots.inject("main", () => ctx.slots.register({ name: "main", key: "ensemble", locale: NS,
-    inject: (): WorkspaceInjected => ({ hooks: { workspace: controller }, workspaces: choices(), controller: {
-      readEnvironment: request => controller.readEnvironment(request), prepareEnvironment: request => controller.prepareEnvironment(request), cancelEnvironment: () => controller.cancelEnvironment(), submitEnvironment: () => controller.submitEnvironment(), approve: request => controller.approve(request), choose: (kind, selection) => controller.choose(kind, selection), select: id => controller.select(id), navigate: view => controller.navigate(view), refreshProjects: () => controller.refreshProjects(), refreshView: () => controller.refreshView(),
-      read: (query, next) => controller.read(query, next), canManage: action => controller.canManage(action), prepare: (action, payload) => controller.prepare(action, payload),
-      cancelPreview: () => controller.cancelPreview(), submit: () => controller.submit(), receipt: () => controller.receipt(), grants: () => controller.grants_(), readDestinations: () => controller.readDestinations(),
-    } }),
+  disposers.push(observeWorkspaces(ctx as unknown as RegistryContext, value => sessions.setWorkspaces(value)));
+  const bind = ctx.locale.register(NS, { en, zh });
+  disposers.push(bind);
+  const t = ctx.locale.bind(NS);
+  // ONE `conversation.view` entry. The old keyed `main` page and the `sidebar.panellist` row are
+  // gone: the tab strip is the Host's own navigation, and a second navigation system beside it
+  // was the structural cause of the duplicate-context defects this redesign removes
+  // (decision.md, "Why the old surface is removed"). Nothing is registered into
+  // `conversation.session.header.views.actions` either: while that list is empty no width budget
+  // applies, so this tab can never be folded into a More menu
+  // (ConversationSession.tsx:125-149).
+  //
+  // `order: 50` sits after the strip's real occupants — `chat` 0, `trajectory` 10, `stats` 40 —
+  // so Ensemble reads as the last tab rather than displacing a first-party view. `label` is a
+  // thunk: the strip re-reads it per render, so the tab follows the active locale without
+  // re-registration. `inject` is called with the occurrence's session id — the same value the
+  // component receives as the standard `sessionId` prop — and returns plain data plus one
+  // observable per session, never a controller captured at registration time.
+  disposers.push(ctx.slots.inject("conversation.view", () => ctx.slots.register({
+    name: "conversation.view",
+    id: "ensemble",
+    order: 50,
+    locale: NS,
+    label: () => t("title"),
+    inject: (sessionId): WorkspaceInjected => ({
+      hooks: { workspace: sessions.source(sessionId), registry: sessions.registry },
+      workspaces: workspaceChoices(registryState.current),
+      controller: sessions.source(sessionId).controllerActions,
+      resolveProject: resolveSessionProject,
+      sessions,
+    }),
   }, Workspace)));
-  disposers.push(ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({
-    name: "sidebar.panellist", id: "ensemble", order: 30, locale: NS, label: () => translate("title"),
-  }, EnsembleIcon)));
   let activeGeneration: number | undefined;
   const syncConnection = (): void => {
     if (connection === undefined) return;
@@ -112,7 +148,7 @@ function compose(ctx: Context, remote: ArchiveRemote): () => Promise<void> {
     const connected = connection.state.getSnapshot() === "connected" && generation !== undefined;
     if (connected && generation === activeGeneration) return;
     activeGeneration = connected ? generation : undefined;
-    void controller.connection(connected);
+    sessions.setConnection(connected, generation);
   };
   if (connection !== undefined) {
     disposers.push(connection.state.subscribe(syncConnection), connection.generation.subscribe(syncConnection));
@@ -120,12 +156,14 @@ function compose(ctx: Context, remote: ArchiveRemote): () => Promise<void> {
   }
   // Owner access is revalidated on focus, not cached across an unattended tab.
   if (typeof window !== "undefined") {
-    const revalidate = (): void => { controller.invalidate(); void controller.refreshProjects(); };
+    const revalidate = (): void => { sessions.revalidate(); };
     window.addEventListener("focus", revalidate);
     disposers.push(() => window.removeEventListener("focus", revalidate));
   }
   return async () => {
-    controller.dispose();
+    // Every session scope is disposed, not just the one the last tab showed: a closed tab must
+    // not leave a watch, a catalogue read or a request in flight.
+    sessions.disposeAll();
     for (const dispose of disposers.reverse()) dispose();
   };
 }
