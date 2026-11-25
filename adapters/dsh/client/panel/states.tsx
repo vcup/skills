@@ -207,7 +207,7 @@ export function BootstrapState({ t, workspace, ownerSurface }: {
  * @param props - the derived profile and everything the variants need.
  * @returns the pane body, or undefined when the profile is `bound`.
  */
-export function StateBody({ project, t, actions, owner, workspace, ownerSurface, explain, selected, bootstrap }: {
+export interface StateBodyProps {
   readonly project: SessionProject;
   readonly t: Translate;
   readonly actions: StateActions;
@@ -217,7 +217,25 @@ export function StateBody({ project, t, actions, owner, workspace, ownerSurface,
   readonly explain: boolean;
   readonly selected: string | undefined;
   readonly bootstrap: boolean;
-}): ReactNode | undefined {
+}
+
+/**
+ * Which full-pane state, if any, replaces the pane body for this project profile.
+ *
+ * Two functions on purpose, and the split is a correctness rule rather than taste:
+ * `paneState` answers "is there a state at all" purely (the shell needs that answer to decide
+ * its split/grid before it renders anything), and `StateBody` is the component that renders it.
+ * The shell must mount `StateBody` as an ELEMENT — calling it would put a second component's
+ * hooks into the shell's own sequence.
+ * @param props - the resolved profile plus the callbacks the state cards offer.
+ * @returns the state's kind, or undefined when the pane shows its normal body.
+ */
+export function paneState(project: SessionProject): SessionProject["kind"] | undefined {
+  return project.kind === "bound" ? undefined : project.kind;
+}
+
+export function StateBody(props: StateBodyProps): ReactNode | undefined {
+  const { project, t, actions, owner, workspace, ownerSurface, explain, selected, bootstrap } = props;
   switch (project.kind) {
     case "no-session": return <NoSessionState t={t} />;
     case "no-workspace": return <NoWorkspaceState t={t} actions={actions} explain={explain} />;
