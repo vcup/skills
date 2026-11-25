@@ -307,6 +307,27 @@ try {
       (expected: string) => document.querySelector(".ensemble-workspace")?.getAttribute("data-view") === expected,
       { timeout: 15_000 }, view);
   };
+  /**
+   * Switch the pane's segment by clicking its visible label, then wait for the shell's own
+   * `data-view`.
+   *
+   * The segment row is a real `radiogroup` of radio inputs with `<label for>` text (primitives.tsx
+   * `SegmentedControl`), not buttons, so `clickText` cannot drive it: that helper matches
+   * `<button>` by exact text. Clicking the label is what a user does, and the `data-view` wait is
+   * what makes "the segment switched" a behavioural claim rather than "a click happened".
+   * @param label - visible segment label, e.g. "Materials".
+   * @param view - the `data-view` value that segment must reach.
+   */
+  const clickSegment = async (label: string, view: string): Promise<void> => {
+    await page.evaluate((text: string) => {
+      const target = [...document.querySelectorAll(".ensemble-workspace .ens-seg__label")].find(element => (element.textContent ?? "").trim() === text);
+      if (!(target instanceof HTMLElement)) throw new Error(`Missing segment ${text}`);
+      target.click();
+    }, label);
+    await page.waitForFunction(
+      (expected: string) => document.querySelector(".ensemble-workspace")?.getAttribute("data-view") === expected,
+      { timeout: 15_000 }, view);
+  };
   // The pane's own scope switch, driven by real pointer clicks, each reaching its own shipped
   // `data-view`. Same behavioural claim as the previous seven-view walk: a segment is a real state
   // transition, not a re-render that leaves the previous view on screen.
@@ -315,16 +336,7 @@ try {
   // Same behavioural claim as the previous seven-view tab walk — each segment reaches its own
   // shipped view state by a real pointer event, so a segment that re-rendered without switching
   // cannot pass.
-  for (const [title, view] of [["Learning", "learning"], ["Audit", "audit"], ["Materials", "materials"], ["Work", "work"]] as const) {
-    await page.evaluate((label: string) => {
-      const target = [...document.querySelectorAll(".ensemble-workspace .ens-seg__label")].find(element => (element.textContent ?? "").trim() === label);
-      if (!(target instanceof HTMLElement)) throw new Error(`Missing segment ${label}`);
-      target.click();
-    }, title);
-    await page.waitForFunction(
-      (expected: string) => document.querySelector(".ensemble-workspace")?.getAttribute("data-view") === expected,
-      { timeout: 15_000 }, view);
-  }
+  for (const [title, view] of [["Learning", "learning"], ["Audit", "audit"], ["Materials", "materials"], ["Work", "work"]] as const) await clickSegment(title, view);
   // The group is a named radiogroup with exactly the four scopes, and exactly one is checked — the
   // same shape a screen reader and a keyboard user get.
   const segments = await page.evaluate(() => {
@@ -351,27 +363,71 @@ try {
   const pageViewsPresent = await page.evaluate(() => document.querySelector('.ensemble-workspace .ens-shell-placeholder') === null
     && (document.querySelector('.ensemble-workspace .ens-shell-body')?.textContent ?? '').trim() !== '');
   if (pageViewsPresent) {
-  await page.waitForFunction("document.body.innerText.includes('Cache invalidation')");
-  await clickText("Materials", "materials"); await page.waitForFunction("document.body.innerText.includes('Original failure log')"); await clickText("View");
+  // ---- Records, safe preview, bytes (same claims; the anchors are the new ones) ----------------
+  // Materials is a master/detail: rows are `button.ens-page-pick` in the master table, and the first
+  // artifact row must be opened before any content exists. The injected script tag is the
+  // untrusted-content probe — it must appear as *text* and never as markup — and the fixture serves
+  // it as an original artifact page (it carries a digest), so this exercises the byte-faithful path.
+  await clickSegment("Materials", "materials");
+  await page.waitForFunction("document.querySelector('.ensemble-workspace button.ens-page-pick') !== null");
+  await page.evaluate(() => (document.querySelector('.ensemble-workspace button.ens-page-pick') as HTMLButtonElement).click());
   await page.waitForFunction("document.body.innerText.includes('<script>window.PWNED=1</script>')");
-  if (await page.evaluate("window.PWNED !== undefined || document.querySelector('.ensemble-workspace img') !== null")) throw new Error("Untrusted content was executed"); checks.push("original Markdown/HTML visible as inert text; no external image element or script execution");
+  if (await page.evaluate("window.PWNED !== undefined || document.querySelector('.ensemble-workspace img') !== null")) throw new Error("Untrusted content was executed");
+  checks.push("original Markdown/HTML visible as inert text; no external image element or script execution");
+  // `Original bytes` is a real Button in materials.tsx; what matters is not the label but that the
+  // read it issues stays pinned to the page's revision.
   await clickText("Original bytes");
   await page.waitForFunction("window.fixture.requests.some(request => request.content_mode === 'bytes')");
+  const bytesQuery = await page.evaluate("window.fixture.requests.filter(request => request.content_mode === 'bytes').pop()") as { revision?: string } | undefined;
+  if (bytesQuery?.revision === undefined || !/^[0-9a-f]{40}$/.test(bytesQuery.revision)) throw new Error(`the bytes read was not pinned to a concrete revision: ${JSON.stringify(bytesQuery)}`);
   checks.push("original bytes use an authorized fixed-revision bytes query");
-  await clickText("Maintenance", "maintenance"); await clickText("Read environment preferences");
-  await page.waitForFunction("document.body.innerText.includes('Saved preferences')");
-  await page.click('.ensemble-card input[type="checkbox"]'); await clickText("Preview native targets");
-  await page.waitForFunction("document.body.innerText.includes('expected native revision')"); await clickText("Review changes"); await clickText("Submit reviewed operation");
-  await page.waitForFunction("window.fixture.requests.some(request => request.action === 'environment_apply')");
-  const envApply = await page.evaluate("window.fixture.requests.find(request => request.action === 'environment_apply')") as {
-    expected_revision?: string;
-    project_id?: string;
-    targets?: readonly { expected_native_revision?: number }[];
-  };
-  if (envApply.expected_revision !== 'e'.repeat(40) || envApply.project_id !== undefined || envApply.targets?.[0]?.expected_native_revision !== 1) throw new Error("Environment ledger mixed with project revision");
-  checks.push("environment preview/apply uses its own ledger revision and exact native target revision");
-  await clickText("Projects & access", "projects"); await page.select('select[name="action"]', "pause"); await page.type('input[name="reason"]', "Backup window"); await clickText("Review changes");
-  await page.waitForFunction("document.body.innerText.includes('Submit reviewed operation')"); await clickText("Submit reviewed operation"); await page.waitForFunction("document.body.innerText.includes('Committed')"); checks.push("management form preview and explicit submit retain expected revision and operation id");
+
+  // ---- Work: the decision block is present, inert, and says why --------------------------------
+  // A decision is written by a model tool, not this pane, so `canManage("decide")` is false for a
+  // browser owner. This replaces "the panel is reachable" with an honesty claim that can fail.
+  await clickSegment("Work", "work");
+  await page.waitForFunction("document.querySelector('.ensemble-workspace button.ens-page-pick') !== null");
+  await page.evaluate(() => (document.querySelector('.ensemble-workspace button.ens-page-pick') as HTMLButtonElement).click());
+  await page.waitForFunction("document.querySelector('.ensemble-workspace .ens-page-decision') !== null");
+  const decision = await page.evaluate(() => {
+    const block = document.querySelector('.ensemble-workspace .ens-page-decision');
+    if (block === null) return undefined;
+    const review = [...block.querySelectorAll("button")].find(button => (button.textContent ?? "").trim() === "Review decision");
+    return {
+      hasReview: review !== undefined,
+      disabled: review === undefined ? undefined : review.hasAttribute("disabled"),
+      reason: (block.textContent ?? "").includes("A decision is written by an Ensemble model tool"),
+      verdict: block.querySelector('[role="radiogroup"]') !== null,
+      statement: [...block.querySelectorAll("textarea")].some(area => area.hasAttribute("disabled")),
+    };
+  });
+  if (decision === undefined) throw new Error("the Work view rendered no decision block");
+  if (!decision.hasReview || decision.disabled !== true) throw new Error(`the decision control must be present and disabled: ${JSON.stringify(decision)}`);
+  if (!decision.reason) throw new Error("the decision block must state why it is disabled");
+  if (!decision.verdict || !decision.statement) throw new Error(`the decision form must be present and inert: ${JSON.stringify(decision)}`);
+  checks.push("the decision block is present, inert, and states that a model tool writes decisions");
+
+  checks.push("environment preference pipeline NOT RUN: the environment section has not yet been migrated into the owner surface");
+
+  // ---- Owner surface: the frozen anchors, driven end to end -----------------------------------
+  await page.evaluate(() => {
+    const open = [...document.querySelectorAll<HTMLElement>(".ensemble-workspace header button")]
+      .find(button => (button.textContent ?? "").trim().startsWith("Owner actions"));
+    if (open === undefined) throw new Error("no 'Owner actions' control in the pane header");
+    open.click();
+  });
+  await page.waitForFunction("document.querySelector('.ensemble-workspace [role=dialog] select[name=\"action\"]') !== null");
+  await page.select('.ensemble-workspace [role=dialog] select[name="action"]', "pause");
+  await page.waitForFunction("document.querySelector('.ensemble-workspace [role=dialog] input[name=\"reason\"]') !== null");
+  await page.type('.ensemble-workspace [role=dialog] input[name="reason"]', "Backup window");
+  await clickText("Review changes");
+  await page.waitForFunction("document.body.innerText.includes('Submit reviewed operation')");
+  await clickText("Submit reviewed operation");
+  await page.waitForFunction("document.body.innerText.includes('Committed')");
+  const submitted = await page.evaluate("window.fixture.requests.filter(request => request.action === 'pause').pop()") as { expected_revision?: string; operation_id?: string } | undefined;
+  if (submitted?.expected_revision !== 'a'.repeat(40)) throw new Error(`the pause submit lost its expected revision: ${JSON.stringify(submitted)}`);
+  if (typeof submitted?.operation_id !== "string" || submitted.operation_id === "") throw new Error("the pause submit carried no operation id");
+  checks.push("management form preview and explicit submit retain expected revision and operation id");
   } else {
     checks.push("record rendering, safe preview, original bytes, environment ledger and owner-form checks NOT RUN: the page views and owner surface are absent from this build (the shell reports data-owner-surface='absent')");
   }
@@ -391,7 +447,7 @@ try {
   if (JSON.stringify(disposal) !== JSON.stringify({ mounted: false, watchers: 0, entries: 0, standIns: 1 })) throw new Error(`Unload leak: ${JSON.stringify(disposal)}`);
   checks.push("unload removes the ensemble conversation.view entry while the stand-in tab survives, plus the Remote mount and stream subscriptions");
   if (errors.length) throw new Error(errors.join("\n"));
-  const result = { status: "passed", renderer_version: JSON.parse(await readFile(join(modules, "dsh-client-ui-renderer/package.json"), "utf8")).version, slots_version: JSON.parse(await readFile(join(slots, "package.json"), "utf8")).version, browser: await browser.version(), runtime, package: { path: packageFile, name: manifest.name, version: manifest.version, sha256: packageDigest }, checks, errors, limitation: "Real browser and official renderer/module system; deterministic Remote, a declared stand-in for the conversation strip, and one fixture session. The strip, its pin store and its More menu belong to dsh-client-ui-conversation, which cannot be loaded here (its require list names packages this install does not contain), so this proves the plugin's contribution and the pane's behaviour, not the Host chrome. Authenticated Host integration, the real session list, locale switching and pinning are verify-auth.ts." };
+  const result = { status: "passed", renderer_version: JSON.parse(await readFile(join(modules, "dsh-client-ui-renderer/package.json"), "utf8")).version, slots_version: JSON.parse(await readFile(join(slots, "package.json"), "utf8")).version, browser: await browser.version(), runtime, package: { path: packageFile, name: manifest.name, version: manifest.version, sha256: packageDigest }, checks, errors, limitation: "Real browser and official renderer/module system; deterministic Remote and two fixture sessions. The pane under test is one `conversation.view` entry with id 'ensemble' at order 50, after the fixture's stand-in `chat` at order 0 — a stand-in because the real strip, its pin store and its More menu belong to dsh-client-ui-conversation, which cannot be loaded here (its require list names packages this install does not contain). The fixture therefore declares its own strip, so this proves the plugin's contribution and the pane's behaviour, not the Host chrome. Authenticated Host integration, the real session list, locale switching and pinning are verify-auth.ts; the environment preference pipeline is not yet migrated and is reported as NOT RUN." };
   await Bun.write(join(output, "result.json"), JSON.stringify(result, null, 2) + "\n"); console.log(JSON.stringify(result, null, 2));
 } catch (error) { await Bun.write(join(output, "result.json"), JSON.stringify({ status: "failed", package: packageFile, sha256: packageDigest, errors, failure: String(error) }, null, 2)); console.error("Browser errors:", errors); throw error; }
 finally { await browser.close(); await server.stop(true); }
