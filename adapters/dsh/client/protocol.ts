@@ -1,8 +1,8 @@
 /** Browser projection of the owner Remote. No Host paths, actors or credentials are inferred here. */
 export type Json = null | boolean | number | string | Json[] | { readonly [key: string]: Json };
 export type Fields = Readonly<Record<string, Json>>;
-import type { ProjectSummary, Query, AdminEnvelope, OwnerContext } from "../../../modules/ensemble/contracts.ts";
-export type { Query };
+import type { ProjectSummary, Query, AdminEnvelope, OwnerContext, DeploymentContext, GrantSubjectCandidate, ReplicaCapability, ConfiguredReplica, ActorIdentity } from "../../../modules/ensemble/contracts.ts";
+export type { Query, DeploymentContext, GrantSubjectCandidate, ReplicaCapability, ConfiguredReplica };
 export type OwnerRequest = AdminEnvelope;
 export type { OwnerContext };
 export interface ProjectCard extends ProjectSummary { readonly paused?: boolean; }
@@ -112,7 +112,321 @@ export function decodeOwner(response: unknown): OwnerContext {
   if (typeof subject.ownerId !== "string" || subject.ownerId === "") return invalid();
   if (typeof subject.hostAuthorityId !== "string" || subject.hostAuthorityId === "") return invalid();
   const current_owner: CurrentOwner = { kind: "owner", ownerId: subject.ownerId, hostAuthorityId: subject.hostAuthorityId };
-  return { capabilities: value.capabilities as string[], root_handles: value.root_handles as string[], source_handles: value.source_handles as string[], destination_handles: value.destination_handles as string[], current_owner, projects: decodeProjects(value) };
+  return { capabilities: value.capabilities as string[], root_handles: value.root_handles as string[], source_handles: value.source_handles as string[], destination_handles: value.destination_handles as string[], current_owner, projects: decodeProjects(value),
+    // Absent means "this Host does not project it", and every other read the page
+    // needs still works — so absence is not a decode failure. Presence, though, is
+    // decoded closed: a `deployment` a Client cannot fully trust must fail loudly
+    // rather than be half-used, because the only consumer fills a form field that
+    // the Host then *enforces* on bind.
+    ...(value.deployment === undefined ? {} : { deployment: decodeDeployment(value.deployment) }),
+    // Same compatibility rule as `deployment`: absent is allowed (an older Host),
+    // but present is decoded closed. The empty list and an absent list are kept
+    // distinct, because one means "this Host says there are none" and the other
+    // means "this Host cannot say" — and the UI must explain a different thing.
+    ...(value.grant_subjects === undefined ? {} : { grant_subjects: decodeGrantSubjects(value.grant_subjects) }),
+    ...(value.grant_subjects_reason === undefined ? {} : { grant_subjects_reason: decodeReason(value.grant_subjects_reason) }),
+    // Same compatibility rule as `deployment`: an older Host omits it and every other read
+    // still works, but a present value is decoded closed. An absent list means "this Host
+    // cannot say", which is a different statement from "this Host says there are none".
+    ...(value.replica_handles === undefined ? {} : { replica_handles: decodeReplicaHandles(value.replica_handles) }),
+    ...(value.replica_handles_reason === undefined ? {} : { replica_handles_reason: decodeReason(value.replica_handles_reason) }),
+    // Configured replicas are a different list from capabilities: these already exist and are
+    // addressed by id. Absence means an older Host; presence is decoded closed.
+    ...(value.replicas === undefined ? {} : { replicas: decodeReplicas(value.replicas) }),
+    ...(value.replicas_reason === undefined ? {} : { replicas_reason: decodeReason(value.replicas_reason) }),
+    // `restore`/`plan_maintenance` take a kind-"backup" handle, which no other list carried.
+    // Absent means an older Host; present is decoded closed like the other handle arrays.
+    ...(value.backup_handles === undefined ? {} : { backup_handles: decodeHandles(value.backup_handles) }),
+    ...(value.backup_handles_reason === undefined ? {} : { backup_handles_reason: decodeReason(value.backup_handles_reason) }) };
+}
+
+/**
+ * Decode the grant-subject candidates, closed.
+ *
+ * A candidate is only a **name the owner may submit**. Granting still goes through
+ * the Host's own policy check, so a wrong entry here cannot authorize anything — but
+ * a *malformed* entry could still make the UI submit a subject that matches nobody
+ * (`sameActor` compares `sessionId` and `rootSessionId` as a pair), which is a silent
+ * no-op grant. So the decode refuses the whole list rather than repairing a row:
+ * partially-trusted identity data is worse here than no data.
+ * @param value - the `grant_subjects` field of an owner response.
+ * @returns the validated candidates, in the Host's order.
+ */
+export function decodeGrantSubjects(value: unknown): readonly GrantSubjectCandidate[] {
+  if (!Array.isArray(value) || value.length > 256) return invalid();
+  const seen = new Set<string>();
+  return value.map(item => {
+    if (!record(item)) return invalid();
+    for (const key of Object.keys(item)) if (!["kind", "sessionId", "rootSessionId", "name", "activity", "depth"].includes(key)) return invalid();
+    if (item.kind !== "session") return invalid();
+    const sessionId = text(item.sessionId), rootSessionId = text(item.rootSessionId);
+    if (sessionId === undefined || sessionId === "" || rootSessionId === undefined || rootSessionId === "") return invalid();
+    // A repeated session would render twice and could be granted twice under one
+    // label; there is no correct way to choose between the rows.
+    if (seen.has(sessionId)) return invalid();
+    seen.add(sessionId);
+    if (item.name !== undefined && (typeof item.name !== "string" || item.name.trim() === "")) return invalid();
+    if (item.activity !== undefined && item.activity !== "running" && item.activity !== "inactive") return invalid();
+    if (item.depth !== undefined && (!Number.isSafeInteger(item.depth) || Number(item.depth) < 0)) return invalid();
+    return {
+      kind: "session" as const, sessionId, rootSessionId,
+      ...(item.name === undefined ? {} : { name: item.name as string }),
+      ...(item.activity === undefined ? {} : { activity: item.activity as "running" | "inactive" }),
+      ...(item.depth === undefined ? {} : { depth: Number(item.depth) }),
+    };
+  });
+}
+
+/** A bounded, non-empty advisory string. */
+function decodeReason(value: unknown): string {
+  if (typeof value !== "string" || value.trim() === "" || value.length > 2000) return invalid();
+  return value;
+}
+
+/**
+ * Decode the bindable replica capabilities, closed.
+ *
+ * A handle here is a **capability the Host already granted**, so the decode is strict on
+ * every field that feeds `configure_replica`: a row whose `deployment_key` or `identity`
+ * were repaired by this side would let the UI submit a binding the authorizer never
+ * covered. A wrong row is worse than no row, so one bad entry refuses the whole list.
+ * @param value - the `replica_handles` field of an owner response.
+ * @returns the validated capabilities, in the Host's order.
+ */
+export function decodeReplicaHandles(value: unknown): readonly ReplicaCapability[] {
+  if (!Array.isArray(value) || value.length > 256) return invalid();
+  const seen = new Set<string>();
+  const shared = ["handle", "kind", "world", "expires_at", "label", "target", "identity"];
+  return value.map(item => {
+    if (!record(item)) return invalid();
+    // The two shapes accept different keys: `deployment_key` belongs to the network arm only,
+    // so a file row carrying one is refused rather than quietly reinterpreted as network.
+    const network = item.target === "network";
+    if (!network && item.target !== "file") return invalid();
+    const allowed = network ? [...shared, "deployment_key"] : shared;
+    for (const key of Object.keys(item)) if (!allowed.includes(key)) return invalid();
+    if (item.kind !== "replica") return invalid();
+    const handle = text(item.handle), world = text(item.world), label = text(item.label), identity = text(item.identity);
+    if (handle === undefined || handle === "") return invalid();
+    if (world === undefined || world === "") return invalid();
+    if (label === undefined || label === "") return invalid();
+    if (identity === undefined || identity === "") return invalid();
+    // A repeated handle would render twice and could be bound twice under one label.
+    if (seen.has(handle)) return invalid();
+    seen.add(handle);
+    if (item.expires_at !== undefined && (!Number.isSafeInteger(item.expires_at) || Number(item.expires_at) < 0)) return invalid();
+    const base = {
+      handle, kind: "replica" as const, world, label, identity,
+      ...(item.expires_at === undefined ? {} : { expires_at: Number(item.expires_at) }),
+    };
+    if (!network) return { ...base, target: "file" as const };
+    // A network capability is only bindable through a declared key, so an empty one is a
+    // malformed row, not a file replica in disguise.
+    const deploymentKey = text(item.deployment_key);
+    if (deploymentKey === undefined || deploymentKey === "") return invalid();
+    return { ...base, target: "network" as const, deployment_key: deploymentKey };
+  });
+}
+
+/**
+ * Decode an opaque handle list, closed.
+ *
+ * A handle is the only thing a caller sends back, so the shape is narrow on purpose: a
+ * non-empty string, no duplicates. Anything else is a row the UI could not submit, and
+ * accepting it would surface a choice the backend then refuses.
+ * @param value - the handle array.
+ * @returns the validated handles, in the Host's order.
+ */
+export function decodeHandles(value: unknown): readonly string[] {
+  if (!Array.isArray(value) || value.length > 256) return invalid();
+  const seen = new Set<string>();
+  return value.map(item => {
+    if (typeof item !== "string" || item === "") return invalid();
+    if (seen.has(item)) return invalid();
+    seen.add(item);
+    return item;
+  });
+}
+
+/**
+ * Decode already-configured replicas, closed.
+ *
+ * These already exist and are addressed by `id`, so `id` and `state` are required while the
+ * capability-derived fields stay optional: a destination handle expires, and pretending the
+ * label was always available would either invent one or drop a real record.
+ * @param value - the `replicas` field of an owner response.
+ * @returns the validated records, in the Host's order.
+ */
+export function decodeReplicas(value: unknown): readonly ConfiguredReplica[] {
+  if (!Array.isArray(value) || value.length > 256) return invalid();
+  const seen = new Set<string>();
+  return value.map(item => {
+    if (!record(item)) return invalid();
+    for (const key of Object.keys(item)) {
+      if (!["project_id", "id", "state", "expected_revision", "last_local_revision", "label", "target", "identity"].includes(key)) return invalid();
+    }
+    // The project is what makes an id meaningful: without it the UI cannot tell whether this
+    // replica belongs to the form it is showing, so it is required rather than defaulted.
+    const projectId = text(item.project_id);
+    if (projectId === undefined || projectId === "") return invalid();
+    const id = text(item.id);
+    if (id === undefined || id === "") return invalid();
+    // Uniqueness is per project, not global: two archives may legitimately hold the same id,
+    // and rejecting that would drop a valid row from a different project.
+    const identity = `${projectId}\u0000${id}`;
+    if (seen.has(identity)) return invalid();
+    seen.add(identity);
+    if (item.state !== "configured" && item.state !== "pushed" && item.state !== "unknown") return invalid();
+    for (const key of ["expected_revision", "last_local_revision", "label", "identity"] as const) {
+      const field = item[key];
+      if (field !== undefined && (typeof field !== "string" || field === "")) return invalid();
+    }
+    if (item.target !== undefined && item.target !== "network" && item.target !== "file") return invalid();
+    // A target without the identity it implies, or a label without a target, is a half-row the
+    // UI would have to guess at: refuse rather than render something misleading.
+    if (item.target === undefined && (item.identity !== undefined || item.label !== undefined)) return invalid();
+    if (item.target !== undefined && item.identity === undefined) return invalid();
+    return {
+      project_id: projectId, id, state: item.state,
+      ...(item.expected_revision === undefined ? {} : { expected_revision: item.expected_revision as string }),
+      ...(item.last_local_revision === undefined ? {} : { last_local_revision: item.last_local_revision as string }),
+      ...(item.label === undefined ? {} : { label: item.label as string }),
+      ...(item.target === undefined ? {} : { target: item.target as "network" | "file" }),
+      ...(item.identity === undefined ? {} : { identity: item.identity as string }),
+    };
+  });
+}
+
+/**
+ * The subjects a grant form may offer: the authenticated owner itself, plus every
+ * session the Host listed.
+ *
+ * The owner entry is **not** a default the caller may assume — it is derived from
+ * `current_owner`, which the Host computed from the connection. Nothing here accepts
+ * a caller-supplied identity, and nothing here grants anything: the objects returned
+ * are exactly the `ActorIdentity` values a `GrantRequest.subject` needs, so the UI
+ * submits a shape the backend already validates.
+ *
+ * `owner` is always first, because granting the owner itself is the ordinary first
+ * run and must not require scrolling past sessions. Sessions keep the Host's order,
+ * which is stable (see `grantSubjectView`).
+ * @param owner - a decoded owner context, or `undefined` when there is none.
+ * @returns the selectable subjects and, when there are no sessions, why.
+ */
+export function grantSubjects(owner: Pick<OwnerContext, "current_owner" | "grant_subjects" | "grant_subjects_reason"> | undefined): {
+  readonly subjects: readonly ActorIdentity[];
+  readonly reason?: string;
+} {
+  if (owner === undefined) return { subjects: [], reason: "the Host has not reported an owner context yet" };
+  const subjects: ActorIdentity[] = [{ kind: "owner", ownerId: owner.current_owner.ownerId, hostAuthorityId: owner.current_owner.hostAuthorityId }];
+  for (const candidate of owner.grant_subjects ?? []) {
+    subjects.push({ kind: "session", sessionId: candidate.sessionId, rootSessionId: candidate.rootSessionId });
+  }
+  // The reason explains the *sessions*, so it is only surfaced when there are none:
+  // with candidates present an old message would be stale noise.
+  const sessions = owner.grant_subjects ?? [];
+  return { subjects, ...(sessions.length > 0 ? {} : { reason: owner.grant_subjects_reason ?? "this Host lists no Session that can be named as a grant subject" }) };
+}
+
+/** What the Client may say about the deployment's source world, with no default. */
+export type DeploymentSourceWorld =
+  | { readonly available: true; readonly sourceWorld: string }
+  | { readonly available: false; readonly reason: string };
+
+/**
+ * Decode the deployment projection, closed.
+ *
+ * The rules, each of which would otherwise become a wrong world in a form:
+ *
+ * 1. Only the two names the contract defines. An extra key is not silently
+ *    ignored — it means the two sides disagree about the contract, and the Client
+ *    cannot guess which one the Host will enforce.
+ * 2. Every present field is a string and non-empty **after trimming**: a
+ *    whitespace-only world is not a world, and treating it as one would produce a
+ *    form that submits and is then refused by the Host for no visible reason.
+ * 3. `sourceWorld` is required, `archiveWorld` optional. That asymmetry is
+ *    compatibility, not precedence: a Host built before `archiveWorld` existed must
+ *    keep decoding, while `archiveWorld` alone is refused because the initialize
+ *    path depends on the source world.
+ * 4. No trimming/normalisation of either value. They are opaque labels that must be
+ *    sent back byte-identical to what the deployment declared.
+ * @param value - the `deployment` field of an owner response.
+ * @returns the decoded projection.
+ */
+export function decodeDeployment(value: unknown): DeploymentContext {
+  if (!record(value)) return invalid();
+  for (const key of Object.keys(value)) if (key !== "sourceWorld" && key !== "archiveWorld") return invalid();
+  if (typeof value.sourceWorld !== "string" || value.sourceWorld.trim() === "") return invalid();
+  // Two legal shapes only, and the reason is compatibility rather than leniency:
+  // a Host built before this field existed projects `sourceWorld` alone, and its
+  // read views must keep working. `archiveWorld` is validated whenever it is
+  // present, and a payload that carries it *without* `sourceWorld` is refused —
+  // that shape would let a caller reach archive kinds while the source world the
+  // initialize path depends on is missing.
+  if (value.archiveWorld === undefined) return { sourceWorld: value.sourceWorld };
+  if (typeof value.archiveWorld !== "string" || value.archiveWorld.trim() === "") return invalid();
+  return { sourceWorld: value.sourceWorld, archiveWorld: value.archiveWorld };
+}
+
+/**
+ * The execution world a location of this kind must be selected in, or why the
+ * Client cannot offer one.
+ *
+ * This is the whole fix for "the location form has an empty world box": the value
+ * is a deployment fact, and for archive kinds it is a *different* fact from the
+ * source world. Copying `sourceWorld` into an archive selection is what a user had
+ * to do before — it succeeds only when a deployment happens to declare both labels
+ * the same, and is refused otherwise.
+ *
+ * The mapping follows the authorizer exactly (`native/locations.ts`): `source`
+ * resolves in the source world, every archive-side kind resolves in the Host-local
+ * world. There is deliberately no fallback between them, and `replica` is absent:
+ * a network replica is named by a deployment destination key rather than a world,
+ * and inventing one here would be a guess about a rule that is under separate
+ * review.
+ * @param owner - a decoded owner context, or `undefined` when there is none.
+ * @param kind - the location kind being selected.
+ * @returns the trusted world to send, or the reason none may be sent.
+ */
+export function locationWorld(
+  owner: Pick<OwnerContext, "deployment"> | undefined,
+  kind: "source" | "destination" | "backup",
+): { readonly available: true; readonly world: string } | { readonly available: false; readonly reason: string } {
+  if (owner === undefined) return { available: false, reason: "the Host has not reported an owner context yet" };
+  const deployment = owner.deployment;
+  if (deployment === undefined) return { available: false, reason: "this Host does not report the deployment's execution worlds, so this client cannot fill a location" };
+  if (kind === "source") return { available: true, world: deployment.sourceWorld };
+  if (deployment.archiveWorld === undefined) {
+    return {
+      available: false,
+      reason: `this Host does not report the Host-local execution world, so an archive-side location (${kind}) cannot be selected from this client; the source world is a different world and is never substituted for it`,
+    };
+  }
+  return { available: true, world: deployment.archiveWorld };
+}
+
+/**
+ * What the Client is allowed to say about the deployment's source world.
+ *
+ * A discriminated result instead of `string | undefined`, because the two cases
+ * call for opposite behaviour and a bare `undefined` invites `?? "host"`:
+ *
+ * - `available: true` — fill the world from the deployment, read-only.
+ * - `available: false` — the Client **cannot** initialize: there is no honest value
+ *   to put in the descriptor, and a typed one would be the user guessing at a
+ *   deployment fact. The reason is shown as-is.
+ *
+ * There is deliberately no default here. A world name is a deployment fact; a
+ * client-side constant would be a fabricated configuration that the Host then
+ * refuses (or worse, accepts) on the user's behalf.
+ * @param owner - a decoded owner context, or `undefined` when there is none.
+ * @returns the trusted value, or the reason it is unavailable.
+ */
+export function deploymentSourceWorld(owner: Pick<OwnerContext, "deployment"> | undefined): DeploymentSourceWorld {
+  if (owner === undefined) return { available: false, reason: "the Host has not reported an owner context yet" };
+  const deployment = owner.deployment;
+  if (deployment === undefined) return { available: false, reason: "this Host does not report the deployment's source world, so this client cannot fill the source location; initialize it from a Host that does" };
+  return { available: true, sourceWorld: deployment.sourceWorld };
 }
 export function decodePage(response: unknown): Page {
   const value = unwrap(response);
@@ -138,16 +452,46 @@ export function failureOf(error: unknown): Failure {
  * @param response - the Host's answer to `destinations({})`.
  * @returns the destinations, in the Host's order.
  */
-export function decodeDestinations(response: unknown): readonly ReplicaDestination[] {
-  // The business value is an array, so it is unwrapped here rather than through
-  // `unwrap`, which is object-shaped by contract (it exists to reject malformed
-  // *records*). A refusal still goes through the same `error.code` path.
-  if (!record(response)) return invalid();
-  if (response.ok === false || response.status === "refused" || response.status === "error") {
-    const error = record(response.error) ? response.error : response;
-    throw new ClientFailure({ code: text(error.code) ?? "not_authorized", message: text(error.message) ?? "The request was refused." });
+/**
+ * Strip every `ok`/`value` envelope from a response, however many layers the transport adds.
+ *
+ * This is the *only* thing that may be peeled. `unwrap` cannot be used here because it is
+ * object-shaped by contract — it returns a record and rejects anything else, while this
+ * method's business value **is an array** — and rewriting `unwrap` to return arrays would
+ * change what every other decoder is allowed to receive.
+ *
+ * Why a loop and not one step: `decodeProjects`/`decodeOwner`/… all call the recursive
+ * `unwrap`, so they tolerate any envelope depth; this decoder peeled exactly one layer by
+ * hand. A response that arrived with two layers therefore decoded fine for `projects` and
+ * threw `invalid_response` for `destinations` on the same Host — a real, shipped
+ * divergence, not a hypothetical one. Peeling symmetrically removes the asymmetry.
+ *
+ * The frame itself (`{type: "server-response", rpcId, result}`) is deliberately **not**
+ * unwrapped here: the Remote adapter hands this function the `result` value, and peeling a
+ * layer this function was never given would be widening the contract on a guess.
+ * @param value - the Remote's answer, possibly wrapped in one or more `ok`/`value` envelopes.
+ * @returns the innermost business value.
+ */
+function deepValue(value: unknown): unknown {
+  let cursor = value;
+  for (let depth = 0; depth < 8; depth += 1) {
+    if (!record(cursor)) return cursor;
+    if (cursor.ok === false || cursor.status === "refused" || cursor.status === "error") {
+      const error = record(cursor.error) ? cursor.error : cursor;
+      throw new ClientFailure({ code: text(error.code) ?? "not_authorized", message: text(error.message) ?? "The request was refused." });
+    }
+    if (cursor.ok === true && "value" in cursor) { cursor = cursor.value; continue; }
+    return cursor;
   }
-  const value = response.ok === true && "value" in response ? response.value : response;
+  return invalid();
+}
+
+export function decodeDestinations(response: unknown): readonly ReplicaDestination[] {
+  // Both the envelope depth and the two legitimate value shapes are handled here: a plain
+  // array, or `{destinations: [...]}`. A refusal inside any envelope layer still surfaces as
+  // its own `error.code`, so `storage_unavailable` keeps meaning "this Host declares no
+  // destinations" and is never confused with a malformed answer.
+  const value = deepValue(response);
   const rows = Array.isArray(value) ? value : record(value) && Array.isArray(value.destinations) ? value.destinations : invalid();
   if (rows.length > 100) return invalid();
   const seen = new Set<string>();

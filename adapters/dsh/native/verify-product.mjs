@@ -319,7 +319,7 @@ try {
         },
         root_handle: 'default',
         source_descriptor: {
-          worldIdentity: process.env.DSH_ENSEMBLE_ARCHIVE_WORLD,
+          worldIdentity: process.env.DSH_ENSEMBLE_SOURCE_WORLD,
           canonicalAddress: source,
           nativeWorkspaceRef: workspace.id,
         },
@@ -354,7 +354,7 @@ try {
       action: 'bind',
       payload: {
         source_descriptor: {
-          worldIdentity: process.env.DSH_ENSEMBLE_ARCHIVE_WORLD,
+          worldIdentity: process.env.DSH_ENSEMBLE_SOURCE_WORLD,
           canonicalAddress: source,
           nativeWorkspaceRef: workspace.id,
         },

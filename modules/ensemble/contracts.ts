@@ -1081,6 +1081,26 @@ export interface OwnerContext {
     readonly root_handles: readonly string[];
     readonly source_handles: readonly string[];
     readonly destination_handles: readonly string[];
+    /**
+     * Live `kind: "backup"` capabilities the owner may pass as `backup_handle`.
+     *
+     * `restore` and `plan_maintenance` both take a `backup_handle`, and both resolve it with
+     * `handles.use(actor, handle, "backup")` (`history.ts:127`), so a handle produced by a
+     * backup-purpose `choose` was unusable: no projection carried that kind, and the UI could
+     * only offer `destination` handles, which those calls refuse. This is the ordinary
+     * recovery path, not an optional extra.
+     *
+     * Deliberately its own field rather than a widened `destination_handles`: the kinds mean
+     * different things (`backup.destination_handle` resolves as `destination`), and merging
+     * them would let a form offer a handle the backend then rejects.
+     *
+     * Opaque ids only. No path, URL or credential: a backup location is a Host fact, and a
+     * caller needs nothing but the handle string. Every use still re-checks actor, kind and
+     * expiry inside `handles.use()`, so listing widens no authority.
+     */
+    readonly backup_handles?: readonly string[];
+    /** Why `backup_handles` is empty, when it is. Advisory text, not a code path. */
+    readonly backup_handles_reason?: string;
     readonly projects: readonly ProjectSummary[];
     /**
      * The authenticated owner this response was produced for.
@@ -1104,6 +1124,327 @@ export interface OwnerContext {
      * It carries two opaque host-scoped ids and no credential, cookie or signature.
      */
     readonly current_owner: Extract<ActorIdentity, { kind: "owner" }>;
+    /**
+     * The deployment fact a first-run owner cannot otherwise learn: the *name* of
+     * the execution world the project's source lives in.
+     *
+     * `initialize` and `bind` both carry a `source_descriptor.worldIdentity`, and
+     * the Host refuses a descriptor that names a different world than the one this
+     * deployment declared. Without this projection the only ways to obtain the
+     * value were to read it out of band (a fixture, a handoff file) or to have the
+     * operator type it — both are guesses presented as configuration, and both
+     * made a pure-UI first run impossible.
+     *
+     * **Optional on the wire, always present from this product's Host.** An absent
+     * field means the Host does not project it; a Client must then say that it
+     * cannot initialize rather than filling in a default. That is a compatibility
+     * rule, not a fallback: there is no world name this package could invent.
+     *
+     * The value is a deployment **label** (the same string the Host compares a
+     * descriptor against), not a path, URL, credential or session identity, and it
+     * is read from the deployment's own configuration at composition time — never
+     * from a request body, a Host path, a Session cwd or another actor's identity.
+     * Only an authenticated owner reaches this projection at all.
+     */
+    readonly deployment?: DeploymentContext;
+    /**
+     * Native Sessions this owner may name as a **grant subject**, for the
+     * grant-taking forms.
+     *
+     * Why this exists: `GrantRequest.subject` is an `ActorIdentity`, and for a
+     * session that means two opaque host-scoped ids (`sessionId` and
+     * `rootSessionId`). Before this projection the only ways to obtain them were to
+     * read a fixture or have the operator paste raw JSON — a guess dressed as
+     * authority, and the specific reason a user could not tell whom they were
+     * granting to.
+     *
+     * Optional on the wire: a Host that predates it omits the field, and a Client
+     * must then say that no candidate can be offered rather than inventing one.
+     *
+     * **Not an authorization.** Every entry is only a *name* the owner may submit;
+     * `grant` still runs the existing policy check (`sameActor`, scope and right
+     * validation) against the submitted subject. Listing a session here grants it
+     * nothing, and a session that is not listed is still refused by the backend for
+     * the ordinary reasons.
+     *
+     * Only an authenticated owner reaches this projection, and — deliberately — it
+     * is **not** the global agent registry: see `grantSubjectView` for the
+     * workspace-scoped rule that decides what may appear.
+     */
+    readonly grant_subjects?: readonly GrantSubjectCandidate[];
+    /** Why `grant_subjects` is empty, when it is. Advisory text, not a code path. */
+    readonly grant_subjects_reason?: string;
+    /**
+     * Network replica capabilities the owner may bind with `configure_replica`.
+     *
+     * Why this is separate from `destination_handles`: that field lists filesystem
+     * destinations (`kind: "destination"`), and widening it to carry network replicas would
+     * change what every existing consumer means by it. A replica selection has no path at
+     * all — its endpoint belongs to the deployment — so the two are not interchangeable and
+     * get separate projections.
+     *
+     * Each entry is an **already-authorized** capability (`choose` produced it), not a
+     * deployment catalogue. `deployment_key` and `identity` are the authorizer's own facts
+     * and never the caller's: the key is written into the capability at `choose` time and
+     * disappears with it, so a picker cannot re-point an existing handle at another
+     * destination.
+     *
+     * Optional on the wire: a Host that predates it omits the field, and the Client must say
+     * so rather than pretend no replica exists.
+     */
+    readonly replica_handles?: readonly ReplicaCapability[];
+    /** Why `replica_handles` is empty, when it is. Advisory text, not a code path. */
+    readonly replica_handles_reason?: string;
+    /**
+     * Replicas this project has **already configured**, so `push_replica`/`fetch_replica`
+     * can be driven from a name instead of a UUID the user has to copy out of a response.
+     *
+     * Strictly separate from `replica_handles`: that field lists capabilities the owner may
+     * still `choose` (a replica that does not exist yet), while this one lists records that
+     * already exist. Mixing them would let a form offer "configure" where it means "push".
+     *
+     * Each entry is a **whitelisted projection** of the stored record, never the record
+     * itself: the stored shape also carries a destination capability handle and a credential
+     * handle, and neither belongs in a browser.
+     */
+    readonly replicas?: readonly ConfiguredReplica[];
+    /** Why `replicas` is empty, when it is. Advisory text, not a code path. */
+    readonly replicas_reason?: string;
+}
+/**
+ * One already-configured replica, as far as a picker needs to know it.
+ *
+ * `id`, `state` and the revisions come straight from the stored record and are always
+ * present. `label`, `target` and `identity` are **optional on purpose**: the record keeps
+ * only a destination *capability handle*, and a handle expires (default fifteen minutes), so
+ * after that the label can no longer be resolved. An absent label is a normal state — the UI
+ * falls back to `id` — not a decode failure, and it must never be filled in by guessing.
+ */
+export interface ConfiguredReplica {
+    /**
+     * The project this replica belongs to, taken from the loop that read it.
+     *
+     * Required, not optional: the list aggregates every project this owner can read, so a row
+     * without its project would leave the UI unable to tell whether the id belongs to the
+     * project whose form is open. That is a wrong-target risk — the form would offer another
+     * project's replica, and the submission would fail or point somewhere unexpected. The UI
+     * filters by its own `selected.project_id`; this value is never inferred from that
+     * selection, it is the project the record was actually read under.
+     */
+    readonly project_id: string;
+    /** Pass as `push_replica.replica_id` / `fetch_replica.replica_id`. Stable across reloads. */
+    readonly id: string;
+    /** The Host's own state for this replica. Not invented here. */
+    readonly state: "configured" | "pushed" | "unknown";
+    /** Known remote revision, when the Host recorded one. */
+    readonly expected_revision?: string;
+    /** Last local revision known to the Host, when recorded. */
+    readonly last_local_revision?: string;
+    /** Readable name for the picker; absent once the destination capability has expired. */
+    readonly label?: string;
+    /** Which replica shape this record is, when it can still be resolved. */
+    readonly target?: "network" | "file";
+    /** Expected remote identity (network) or Host world (file), when resolvable. */
+    readonly identity?: string;
+}
+/**
+ * One replica capability the owner may bind with `configure_replica`.
+ *
+ * A replica has **two real shapes**, and the difference is a deployment fact rather than a
+ * caller choice: the replication engine treats a capability carrying a `deploymentKey` as the
+ * network shape and everything else as a Host-local **file** shape (`replication.ts:208-210`,
+ * `:286-288`). A single flat record with a required `deployment_key` therefore cannot express
+ * a legitimate file replica — it would either drop it or, worse, let a file capability be
+ * read as a network one. So this is a discriminated union and `deployment_key` exists only in
+ * the network arm.
+ *
+ * Neither arm carries a URL or a credential: the endpoint is a deployment fact, and the
+ * credential is a separate `configure_replica` argument (`file` replicas require the literal
+ * `"none"`). A `file` arm also does not carry the absolute path: the display `label` is enough
+ * for a picker, and a Host path is not something a projection needs to publish.
+ */
+export type ReplicaCapability = ReplicaNetworkCapability | ReplicaFileCapability;
+interface ReplicaCapabilityBase {
+    /** Pass as `configure_replica.destination_handle`. */
+    readonly handle: string;
+    readonly kind: "replica";
+    /** The trusted execution world the capability was authorized in. */
+    readonly world: string;
+    /** Capability expiry (epoch ms), when the Host reports one. */
+    readonly expires_at?: number;
+    /** Human-readable name for a picker. Never a credential or an endpoint. */
+    readonly label: string;
+}
+/**
+ * A network replica: the deployment declares where it lives.
+ *
+ * `identity` is the deployment-declared remote identity, and the capability's
+ * `deployment_key` is what the authorizer granted at `choose` time, so a picker cannot
+ * re-point an existing handle at another destination.
+ */
+export interface ReplicaNetworkCapability extends ReplicaCapabilityBase {
+    readonly target: "network";
+    /** The deployment's own destination name; also the replication `deploymentKey`. */
+    readonly deployment_key: string;
+    /** For `expected_remote_identity`. */
+    readonly identity: string;
+}
+/**
+ * A Host-local file replica.
+ *
+ * It has no `deployment_key` at all — that absence is what makes it the file shape — and the
+ * engine additionally requires its world to be the registered Host world and its
+ * `credential_handle` to be exactly `"none"` (`replication.ts:178-187`).
+ */
+export interface ReplicaFileCapability extends ReplicaCapabilityBase {
+    readonly target: "file";
+    /**
+     * For `expected_remote_identity`. The engine requires this to equal the capability's own
+     * world for a file replica, so it is projected from that world rather than invented.
+     */
+    readonly identity: string;
+}
+/**
+ * One Session the owner may choose as a grant subject.
+ *
+ * The two ids are the whole identity of a session subject and they are **not
+ * interchangeable**: `rootSessionId` is the owning tree's root, and copying
+ * `sessionId` into it (which the fixtures make look correct, since there the caller
+ * *is* its own root) would produce a subject that `sameActor` never matches — a
+ * grant that silently authorizes nobody.
+ */
+/**
+ * The identity one existing grant was issued to, as a diagnosis row states it.
+ *
+ * This is `ActorIdentity` — the same two shapes a `Grant.subject` already has — and
+ * deliberately nothing more: no display name, no email, no host path. A revoke picker needs
+ * to tell "the owner's own grant" from "a session's grant", and the ids are what the backend
+ * matches; a name would have to be guessed or pulled from another projection, and a guessed
+ * name is how a user revokes the wrong grant.
+ */
+export type GrantSubjectIdentity = ActorIdentity;
+export interface GrantSubjectCandidate {
+    readonly kind: "session";
+    readonly sessionId: string;
+    /** The tree root this session really belongs to. Never copied from `sessionId`. */
+    readonly rootSessionId: string;
+    /** Native display name (`path`/`name`/`label`), when the Host holds one. */
+    readonly name?: string;
+    /** The native activity flag, when known. Absent is not "inactive". */
+    readonly activity?: "running" | "inactive";
+    /** Distance below the root; 0 for the root itself. */
+    readonly depth?: number;
+}
+/** Deployment facts an authenticated owner may read. Closed: at most two fields. */
+export interface DeploymentContext {
+    /** The deployment-declared source execution world. Non-empty; opaque label. */
+    readonly sourceWorld: string;
+    /**
+     * The deployment's **Host-local** execution world: the one in which archive-side
+     * locations (root, destination, backup) actually live.
+     *
+     * `sourceWorld` is the wrong answer for those kinds and must never be substituted
+     * for them: a source often runs in a different world from the Host, and the
+     * authorizer compares the two labels separately (`kind === "source" ? source :
+     * hostLocal`). Before this field existed a user could only fill an archive
+     * location by copying the source label — which happens to work exactly when a
+     * fixture declares both labels equal, and fails on a real two-world deployment.
+     *
+     * Optional on the wire so a Host that predates it still decodes: a Client then
+     * reports archive locations as unavailable rather than guessing.
+     *
+     * A label, never a path, URL or credential; read from the deployment's own
+     * composition (`options.hostWorld`), not derived from `sourceWorld`, a request,
+     * or any filesystem address.
+     */
+    readonly archiveWorld?: string;
+}
+/**
+ * Turn already-resolved native session rows into the closed candidate list.
+ *
+ * Pure on purpose: the *selection* rules that matter for safety are all here, so
+ * they are testable without a Host, and the Host-side gatherer only resolves native
+ * objects. The rules:
+ *
+ * - A candidate needs **both** ids as non-empty strings. A row whose root is missing
+ *   is dropped rather than defaulted to its own id: defaulting is precisely the bug
+ *   that makes a grant match nobody, because `sameActor` compares the pair.
+ * - `rootSessionId` is whatever the caller resolved from the native tree. This
+ *   function never derives one, so it cannot "repair" a wrong mapping.
+ * - Duplicates by `sessionId` collapse to the first occurrence; a session cannot be
+ *   two subjects.
+ * - Order is stable and total: root before children, then by name, then by id. A
+ *   caller re-rendering the same native state gets the same order, and two sessions
+ *   sharing a display name still have distinct positions (by id) instead of
+ *   swapping places.
+ * - The list is capped, and the cap is applied after sorting so the cut is
+ *   deterministic rather than dependent on registry iteration order.
+ * @param rows - resolved session facts, already filtered to what this owner may see.
+ * @returns the closed candidate list.
+ */
+export function grantSubjectView(rows: readonly {
+    readonly sessionId: string;
+    readonly rootSessionId: string;
+    readonly name?: string;
+    readonly activity?: "running" | "inactive";
+    readonly depth?: number;
+}[], max = 256): readonly GrantSubjectCandidate[] {
+    const seen = new Set<string>();
+    const kept: GrantSubjectCandidate[] = [];
+    for (const row of rows) {
+        if (typeof row.sessionId !== "string" || row.sessionId.trim() === "") continue;
+        if (typeof row.rootSessionId !== "string" || row.rootSessionId.trim() === "") continue;
+        if (seen.has(row.sessionId)) continue;
+        seen.add(row.sessionId);
+        kept.push({
+            kind: "session",
+            sessionId: row.sessionId,
+            rootSessionId: row.rootSessionId,
+            ...(typeof row.name === "string" && row.name.trim() !== "" ? { name: row.name } : {}),
+            ...(row.activity === "running" || row.activity === "inactive" ? { activity: row.activity } : {}),
+            ...(typeof row.depth === "number" && Number.isSafeInteger(row.depth) && row.depth >= 0 ? { depth: row.depth } : {}),
+        });
+    }
+    kept.sort((left, right) => (left.depth ?? 0) - (right.depth ?? 0)
+        || (left.name ?? "").localeCompare(right.name ?? "", "en")
+        || left.sessionId.localeCompare(right.sessionId, "en"));
+    return kept.slice(0, max);
+}
+/**
+ * Build the owner catalogue response from named fields, with the deployment facts
+ * supplied separately by the Host that composed this product.
+ *
+ * The rules this function exists to hold, each of which an inline object literal in
+ * the Host got wrong or could get wrong on the next edit:
+ *
+ * 1. Deployment facts are never copied from the inner `base` value. The registry's
+ *    context is storage-derived; a stored or echoed `deployment` there must not
+ *    become the answer, so both fields are taken from the second argument only.
+ * 2. The two worlds stay distinct. `sourceWorld` and `archiveWorld` are separate
+ *    declarations and are projected as such; there is deliberately no code path that
+ *    fills one from the other, because the authorizer compares them separately and a
+ *    substitution would show a user a world the Host will refuse.
+ * 3. The response is a closed list of fields. Anything else a future store puts on
+ *    `base` is not projected to a browser by accident.
+ * @param base - the authorized context: capabilities, handles, projects and the verified owner.
+ * @param deployment - the deployment declarations from this Host's own composition.
+ * @returns the wire response.
+ */
+export function ownerContextView(base: OwnerContext, deployment: DeploymentContext): OwnerContext {
+    return {
+        capabilities: [...base.capabilities],
+        root_handles: [...base.root_handles],
+        source_handles: [...base.source_handles],
+        destination_handles: [...base.destination_handles],
+        ...(base.backup_handles === undefined ? {} : { backup_handles: [...base.backup_handles] }),
+        ...(base.backup_handles_reason === undefined ? {} : { backup_handles_reason: base.backup_handles_reason }),
+        projects: base.projects,
+        current_owner: base.current_owner,
+        deployment: {
+            sourceWorld: deployment.sourceWorld,
+            ...(deployment.archiveWorld === undefined ? {} : { archiveWorld: deployment.archiveWorld }),
+        },
+    };
 }
 export interface ArchiveInterface {
     execute(actor: Actor, request: TransactionRequest, signal: AbortSignal): Promise<Result<Receipt>>;

@@ -108,4 +108,12 @@ describe("initialize prefilled grant", () => {
     expect(submit("initialize", { limits: JSON.stringify({ ...LIMITS, page_items: 0 }) }, OWNER).ok).toBe(false);
     expect(submit("initialize", { limits: "{}" }, OWNER).ok).toBe(false);
   });
+
+  test("a cleared limits field stays cleared and names the missing field, never silently refilled", () => {
+    // The operator deliberately emptied a defaulted field: `=== undefined` keeps it emptied,
+    // and submit names the exact missing field instead of re-injecting a hidden default.
+    const effective = effectiveFields("initialize", { limits: "" }, OWNER);
+    expect(effective.limits).toBe("");
+    expect(() => submit("initialize", { limits: "" }, OWNER)).toThrow("limits");
+  });
 });

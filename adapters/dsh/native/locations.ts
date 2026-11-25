@@ -111,13 +111,16 @@ export function locationAuthorizer(worlds: readonly LocationWorld[], destination
       }
       const declared = destinations?.(request.destinationKey);
       if (declared === undefined) return failure("not_authorized", "this deployment does not declare that replica destination");
-      // No filesystem re-check is possible or meaningful for a remote; the caller
-      // re-authorizes on every use instead, so `check` reports only that the
-      // destination is still declared.
+      // A network replica has no Host-local path and no caller-chosen world. Its
+      // endpoint belongs to the deployment, so the capability records the Host world
+      // the authorizer itself registered rather than echoing `request.world`. That
+      // keeps `world` a trusted fact downstream (replication branches on it for
+      // file replicas only) and removes the caller string from the authorization.
+      const host = worlds.filter(world => world.hostLocal);
+      if (host.length !== 1) return failure("not_authorized", "the registered Host-local execution world is not uniquely available");
       const key = request.destinationKey;
       return success({
-        world: request.world,
-        path: "",
+        world: host[0]!.identity,
         deploymentKey: key,
         check: async (control: AbortSignal) => !control.aborted && destinations?.(key) !== undefined,
       });

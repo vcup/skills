@@ -12,14 +12,15 @@ function Details({ value }: { value: Json | undefined }): ReactNode {
 /** Environment revisions are separate from the selected project's archive revision. */
 export function EnvironmentPane({ actions, state, t }: { actions: EnvironmentActions; state: Snapshot; t: Translate }): ReactNode {
   const [preferences, setPreferences] = useState('{"roles":[]}');
-  const [historical, setHistorical] = useState(""); const [grants, setGrants] = useState("[]"); const [invalid, setInvalid] = useState(false);
+  const [historical, setHistorical] = useState(""); const [grants, setGrants] = useState("[]");
+  const [invalid, setInvalid] = useState<string | undefined>(undefined);
   const [selected, setSelected] = useState<string[]>([]);
   const environment = state.environment;
   const targets = Array.isArray(environment?.native_targets) ? environment.native_targets.filter((item): item is string => typeof item === "string") : [];
   const applications = Array.isArray(environment?.applications) ? environment.applications.filter(record) as Fields[] : [];
   const preview = state.environmentPreview;
   const prepareJson = (action: string, field: string, value: string): void => {
-    try { actions.prepareEnvironment({ action, [field]: json(JSON.parse(value)) }); setInvalid(false); } catch { setInvalid(true); }
+    try { actions.prepareEnvironment({ action, [field]: json(JSON.parse(value)) }); setInvalid(undefined); } catch (error) { setInvalid((error as Error).message); }
   };
   return <section className="ensemble-card"><h2>{t("environmentTitle")}</h2><p>{t("environmentSeparate")}</p>
     <div className="ensemble-toolbar"><button disabled={!state.connected || state.environmentBusy} onClick={() => { void actions.readEnvironment(); }}>{t("environment_read")}</button>
@@ -31,7 +32,7 @@ export function EnvironmentPane({ actions, state, t }: { actions: EnvironmentAct
     <details><summary>{t("environmentGrant")}</summary><form className="ensemble-form" onSubmit={event => { event.preventDefault(); prepareJson("environment_grant_read", "grants", grants); }}><label>{t("grants")}<textarea required value={grants} onChange={event => { setGrants(event.target.value); actions.cancelEnvironment(); }} /></label><button disabled={state.environmentBusy}>{t("prepare")}</button></form></details>
     <h3>{t("environment_reconcile")}</h3>{applications.map(application => <article className="ensemble-card" key={String(application.operation_id)}><Details value={application} /><button disabled={state.environmentBusy} onClick={() => actions.prepareEnvironment({ action: "environment_reconcile", application_id: application.operation_id! })}>{t("environment_reconcile")}</button></article>)}</>}
     {state.environmentUncertain && <p className="ensemble-banner">{t("uncertain")} <code>{state.environmentUncertain}</code></p>}
-    {invalid && <p role="alert">{t("invalidFields")}</p>}
+    {invalid !== undefined && <p role="alert">{t("invalidFields")}{invalid !== "" ? ` · ${invalid}` : ""}</p>}
     {preview && <section className="ensemble-card"><h3>{t("preview")}</h3><Details value={preview} />{Array.isArray(preview.targets) && typeof preview.desired_revision === "string" && <button disabled={state.environmentBusy} onClick={() => actions.prepareEnvironment({ action: "environment_apply", desired_revision: preview.desired_revision!, targets: (preview.targets as Fields[]).map(target => ({ target_id: target.target_id!, expected_native_revision: target.expected_native_revision! })) })}>{t("prepare")}</button>}{typeof preview.next_offset === "number" && <button onClick={() => { void actions.readEnvironment({ action: "environment_history", revision: preview.read_revision!, offset: preview.next_offset! }); }}>{t("more")}</button>}</section>}
     {state.environmentPending && <section className="ensemble-card"><h3>{t("prepare")}</h3><p>{t("impact")}</p><Details value={state.environmentPending} /><div className="ensemble-toolbar"><button disabled={state.environmentBusy || !state.connected} onClick={() => { void actions.submitEnvironment(); }}>{t("confirm")}</button><button onClick={() => actions.cancelEnvironment()}>{t("cancel")}</button></div></section>}
     {state.environmentResult && <section role="status"><h3>{t("saved")}</h3><Details value={state.environmentResult} /></section>}

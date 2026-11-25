@@ -149,13 +149,10 @@ export function createReplicaMaintenance(deps: {
             if (!request.expectedIdentity || request.expectedIdentity.length > 512 || request.credentialHandle.length > 512)
                 return failure("invalid_input", "replica requires bounded native identity and credential handles");
             const replica: Replica = { id: `replica_${randomUUID()}`, archiveId, destinationHandle: request.destinationHandle, expectedIdentity: request.expectedIdentity, credentialHandle: request.credentialHandle, expectedRevision: null, state: "configured" };
-            if (cap.value.world !== deps.hostWorld) {
-                // The deployment key comes from the native authorization that issued this
-                // capability. Without it the transport cannot resolve a URL, and guessing
-                // from `destinationHandle` would let a runtime id masquerade as a
-                // deployment name; refuse instead of falling back.
-                if (!cap.value.deploymentKey)
-                    return failure("not_authorized", "this destination is not a declared replica destination of the deployment");
+            // Network-ness is a deployment fact, not a caller string: a replica whose
+            // capability carries a deployment key is the network shape, everything else is
+            // a Host-local file shape. The caller's `world` must not select this branch.
+            if (typeof cap.value.deploymentKey === "string" && cap.value.deploymentKey !== "") {
                 const context: ReplicaTransferContext = { primaryRoot: lease.repository, destinationKey: cap.value.deploymentKey };
                 // Every network call goes through one classifier so a provider
                 // message can never surface as an archive refusal.
@@ -174,6 +171,12 @@ export function createReplicaMaintenance(deps: {
                 }
             }
             else {
+                // A file replica lives in the registered Host world. The world is still
+                // checked here (fail-closed) but it does not *select* this branch: only the
+                // absence of a deployment key does. A capability whose world was not issued
+                // by the native authorizer for the Host world is refused, never written to.
+                if (cap.value.world !== deps.hostWorld)
+                    return failure("not_authorized", "a Host-local replica destination must be selected in the registered Host world");
                 if (cap.value.path === undefined)
                     return failure("invalid_input", "a Host-local replica destination requires a filesystem path");
                 if (replica.credentialHandle !== "none")
@@ -199,12 +202,15 @@ export function createReplicaMaintenance(deps: {
             const cap = await deps.handles.use(actor, replica.destinationHandle, "replica", signal);
             if (!cap.ok)
                 return cap;
-            const network = cap.value.world !== deps.hostWorld;
-            if (network && !cap.value.deploymentKey)
-                return failure("not_authorized", "this destination is not a declared replica destination of the deployment");
-            const context: ReplicaTransferContext = { primaryRoot: lease.repository, destinationKey: cap.value.deploymentKey ?? "" };
+            // Network-ness is a deployment fact, not a caller string: a replica whose
+            // capability carries a deployment key is the network shape, everything else is
+            // a Host-local file shape. The caller's `world` must not select this branch.
+            const network = typeof cap.value.deploymentKey === "string" && cap.value.deploymentKey !== "";
+            if (!network && cap.value.world !== deps.hostWorld)
+                return failure("not_authorized", "a Host-local replica destination must be selected in the registered Host world");
             if (!network && (cap.value.path === undefined || !lease.destinationAllowed(cap.value.path)))
                 return failure("invalid_input", "replica overlaps a primary archive or bound source");
+            const context: ReplicaTransferContext = { primaryRoot: lease.repository, destinationKey: network ? cap.value.deploymentKey! : "" };
             try {
                 // One authorization per operation, with its capability threaded through every
                 // call this push makes. Nothing is remembered between operations.
@@ -274,11 +280,15 @@ export function createReplicaMaintenance(deps: {
             const cap = await deps.handles.use(actor, replica.destinationHandle, "replica", signal);
             if (!cap.ok)
                 return cap;
-            if (cap.value.world === deps.hostWorld && (cap.value.path === undefined || !lease.destinationAllowed(cap.value.path)))
+            // Network-ness is a deployment fact, not a caller string: a replica whose
+            // capability carries a deployment key is the network shape, everything else is
+            // a Host-local file shape. The caller's `world` must not select this branch.
+            const network = typeof cap.value.deploymentKey === "string" && cap.value.deploymentKey !== "";
+            if (!network && cap.value.world !== deps.hostWorld)
+                return failure("not_authorized", "a Host-local replica destination must be selected in the registered Host world");
+            if (!network && (cap.value.path === undefined || !lease.destinationAllowed(cap.value.path)))
                 return failure("invalid_input", "replica overlaps a primary archive or bound source");
-            if (cap.value.world !== deps.hostWorld && !cap.value.deploymentKey)
-                return failure("not_authorized", "this destination is not a declared replica destination of the deployment");
-            const context: ReplicaTransferContext = { primaryRoot: lease.repository, destinationKey: cap.value.deploymentKey ?? "" };
+            const context: ReplicaTransferContext = { primaryRoot: lease.repository, destinationKey: network ? cap.value.deploymentKey! : "" };
             try {
                 const before = await lease.head();
                 let result: {
@@ -286,7 +296,7 @@ export function createReplicaMaintenance(deps: {
                     head: string;
                     readOnly: true;
                 };
-                if (cap.value.world !== deps.hostWorld) {
+                if (network) {
                     // Same discipline as push: one authorization, capability threaded, nothing
                     // remembered across operations.
                     const capability = await deps.network?.authorize(actor, replica, signal, context);

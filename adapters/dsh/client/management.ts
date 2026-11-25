@@ -1,4 +1,4 @@
-import type { AdminPayloads } from "../../../modules/ensemble/contracts.ts";
+import type { AdminPayloads, ArchiveLimits } from "../../../modules/ensemble/contracts.ts";
 import type { LocaleKey } from "./locales.ts";
 import { json, type Fields, type Json } from "./protocol.ts";
 export interface FormField { readonly name: string; readonly label: LocaleKey; readonly format?: "json" | "list" | "number"; readonly optional?: boolean; }
@@ -38,15 +38,17 @@ export function effectiveFields(
   owner: OwnerSubject | undefined,
 ): Readonly<Record<string, string | undefined>> {
   if (action !== "initialize") return values;
-  if (values.initial_grants !== undefined) return values;
-  // No owner reported yet: leave the field untouched rather than inventing a subject. The
-  // form then cannot submit a legal initialize, which is the honest outcome — the Host's
-  // decoder refuses an empty list, and that refusal is better than a fabricated actor.
-  if (owner === undefined) return values;
-  return {
-    ...values,
-    initial_grants: JSON.stringify([{ subject: owner, rights: ["read"], scope: { kind: "project" } }]),
-  };
+  // Both initialize defaults are independent: the operator may touch one and not the
+  // other, and an untouched field must still be filled for a legal submit. `=== undefined`
+  // (not truthiness) keeps a deliberately cleared field authoritative.
+  let result = values;
+  if (result.initial_grants === undefined && owner !== undefined) {
+    result = { ...result, initial_grants: ownerGrantJson(owner) };
+  }
+  if (result.limits === undefined) {
+    result = { ...result, limits: limitsJson(DEFAULT_LIMITS) };
+  }
+  return result;
 }
 /** Forms describe owner operations only. They never invent model actors or infer owner approval. */
 export const management = {
@@ -87,4 +89,59 @@ export function formPayload(action: ManagementAction, values: Readonly<Record<st
     else result[field.name] = value;
   }
   return result;
+}
+
+/**
+ * Client-local **recommended initial** archive limits, kept as a pure constant rather than
+ * imported from the FS-backed store (a runtime module with Node `fs` imports the browser
+ * bundle must not pull in). These are NOT an authoritative backend default and are not the
+ * store's `DEFAULT_LIMITS`: the Host's closed `limits` schema validates every submitted
+ * value on its own terms, so this is only a sane, user-editable starting value — never a
+ * claim that the backend will accept these exact numbers, and never an authority fact.
+ */
+export const DEFAULT_LIMITS: Readonly<ArchiveLimits> = {
+  inline_input_bytes: 256 * 1024,
+  response_bytes: 32 * 1024,
+  artifact_bytes: 64 * 1024 * 1024,
+  upload_chunk_bytes: 1024 * 1024,
+  upload_total_bytes: 256 * 1024 * 1024,
+  concurrent_uploads: 4,
+  page_items: 50,
+} as const;
+
+/** The ordered, human-facing limits fields, so the structured form and the JSON textarea stay one source. */
+export const LIMIT_FIELDS: readonly (readonly [keyof ArchiveLimits, LocaleKey])[] = [
+  ["inline_input_bytes", "limitInlineInputBytes"],
+  ["response_bytes", "limitResponseBytes"],
+  ["artifact_bytes", "limitArtifactBytes"],
+  ["upload_chunk_bytes", "limitUploadChunkBytes"],
+  ["upload_total_bytes", "limitUploadTotalBytes"],
+  ["concurrent_uploads", "limitConcurrentUploads"],
+  ["page_items", "limitPageItems"],
+];
+
+/** Serialize a structured limits object to the exact JSON the `limits` form field submits. */
+export function limitsJson(limits: Readonly<Record<string, number>>): string {
+  return JSON.stringify(limits);
+}
+
+/** Parse a limits JSON string back to its numeric fields, or `undefined` when it is not a valid object. */
+export function parseLimits(value: string): Readonly<Record<string, number>> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const out: Record<string, number> = {};
+    for (const [key, entry] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof entry !== "number" || !Number.isSafeInteger(entry) || entry < 1) return undefined;
+      out[key] = entry;
+    }
+    return out;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Build the `initial_grants` JSON for the authenticated owner's minimal read/project grant. */
+export function ownerGrantJson(owner: OwnerSubject): string {
+  return JSON.stringify([{ subject: owner, rights: ["read"], scope: { kind: "project" } }]);
 }
