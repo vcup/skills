@@ -41,10 +41,12 @@ export type SubagentStopReasonText =
 /** Argument shape accepted by the model-facing tool. */
 export interface WaitArguments {
   /**
-   * Full names (path from the tree root, e.g. `reviewer/checker`) or Session
-   * ids of the subagents to wait on. Omit to wait on every visible subagent
-   * (the caller and the root are always excluded). An empty array is an error:
-   * the caller is never a valid target.
+   * Optional narrowing filter: full names (path from the tree root, e.g.
+   * `reviewer/checker`) or Session ids. Omit it in the normal case; omission is
+   * the whole visible tree (the caller and the root are always excluded). Pass
+   * it only when changes from other concurrently running members must not
+   * satisfy the wait. An empty array is an error: the caller is never a valid
+   * target.
    */
   readonly agents?: readonly string[];
   /** `change` (default) or `idle`. */
@@ -76,6 +78,47 @@ export class WaitArgumentError extends Error {
 
 /** The one reserved name that must never be a target of this tool. */
 export const ROOT_NAME = "lead";
+
+/**
+ * Model-facing hint for an explicit `agents` list that resolved to exactly the
+ * whole default set: such a call is semantically identical to omitting `agents`.
+ */
+export const WHOLE_TREE_HINT = "agents matched every visible member; omit agents unless you need to ignore other members";
+
+/**
+ * Model-facing tool description.
+ *
+ * It lives here, not inline in `index.ts`, so the wording is compiled and
+ * asserted by the plain test program: `index.ts` reaches `@deepseek-ai/*` and
+ * cannot be imported by `bun test`. The order is deliberate — the default call
+ * comes first and `agents` is introduced as a narrowing filter, because a
+ * description that lists a selector first reads as a required selector and gets
+ * filled in mechanically.
+ */
+export const TOOL_DESCRIPTION =
+  "Wait for a change in your own subagent tree without ending your turn. It waits on your " +
+  "whole visible subagent tree by default: call it with no arguments, or with only `event`, " +
+  "`condition`, or `timeout_ms`. `agents` is an optional narrowing filter for the rarer case " +
+  "where changes from other running members must not wake you; once you narrow, a change " +
+  "from an unlisted member does not satisfy the wait, so the call can time out while your " +
+  "tree actually progressed. Blocks until the targets satisfy `event`/`condition` (change: a " +
+  "target changed from its baseline — running→inactive, inactive→running, disposal, or " +
+  "unreachable; idle: a target reached inactive), the deadline elapses, or the call is " +
+  "cancelled. The caller and the root are never targets. `timeout_ms` omitted or null waits " +
+  "without a deadline, measured from when the call starts. Returns which members changed (a " +
+  "change is latched even if the status later reverts) and each member's latest status. It " +
+  "observes, never delivers, messages: use send_message to act.";
+
+/**
+ * Model-facing `agents` description: the parameter is optional narrowing, not a
+ * selector. Accepted forms and the root/caller exclusion are unchanged.
+ */
+export const AGENTS_DESCRIPTION =
+  "Optional narrowing filter. Omit it in the normal case: the wait already covers every " +
+  "visible subagent. Pass it only when other concurrently running members must not wake " +
+  "you, because a change from a member you did not list will not satisfy the wait. " +
+  "Entries are full names (path from the tree root, e.g. \"reviewer/checker\") or Session " +
+  "ids. The caller and the root (lead) are never valid targets.";
 
 /** Upper bound for an explicit timeout: Node's largest un-clamped timer delay. */
 export const MAX_TIMER_DELAY_MS = 2_147_483_647;
@@ -202,6 +245,49 @@ export interface WaitResult {
   readonly changed: string[];
   /** Every waited-on member and its latest observed status. */
   readonly members: WaitMemberResult[];
+  /** Present only when an explicit `agents` list resolved to the whole default set. */
+  readonly hint?: string;
+}
+
+/**
+ * The selection an omitted `agents` means: every visible member except the root
+ * and the caller, in catalog order.
+ *
+ * This is the tool's advertised default, so it lives beside the hint: both the
+ * default path and the "did an explicit list merely restate it" check use this
+ * one definition rather than two copies of the same filter.
+ *
+ * @param names - every visible member name, in catalog order.
+ * @param callersName - the caller's own canonical name.
+ * @returns the default target names.
+ */
+export function defaultTargets(names: readonly string[], callersName: string): readonly string[] {
+  return names.filter((name) => name !== ROOT_NAME && name !== callersName);
+}
+
+/**
+ * Decide the optional `hint` for an explicit selection that resolved to exactly
+ * the default whole-tree selection.
+ *
+ * Omitting `agents` is the advertised call; naming every visible member is the
+ * same wait with more arguments. Reporting that equivalence is the only
+ * feedback the arguments can carry, so a model that mechanically filled the
+ * parameter learns it was unnecessary without changing what the call waits on.
+ * Omitted `agents` yields no hint: there is nothing to correct.
+ *
+ * @param explicit - whether the caller passed `agents` at all.
+ * @param targets - the resolved target names.
+ * @param defaultTargets - the set an omitted `agents` would have produced.
+ * @returns the hint, or `undefined` when the selection really did narrow.
+ */
+export function wholeTreeHint(
+  explicit: boolean,
+  targets: readonly string[],
+  defaultTargets: readonly string[],
+): string | undefined {
+  if (!explicit || targets.length !== defaultTargets.length) return undefined;
+  const defaults = new Set(defaultTargets);
+  return targets.every((name) => defaults.has(name)) ? WHOLE_TREE_HINT : undefined;
 }
 
 /**
@@ -262,6 +348,9 @@ export function isSatisfied(
  * sorted for determinism — it is *not* recomputed from baseline-vs-latest, so a
  * member that changed and then reverted is still reported as changed. `members`
  * reports every waited-on target with its latest status, sorted by name.
+ *
+ * `hint` is the optional {@link wholeTreeHint} verdict. It annotates the result
+ * only: it never alters `satisfiedBy`, `changed`, `members`, or `timedOut`.
  */
 export function projectResult(
   args: Pick<NormalizedWait, "condition" | "event">,
@@ -270,6 +359,7 @@ export function projectResult(
   latest: ReadonlyMap<string, MemberStatus>,
   stopReasons: ReadonlyMap<string, SubagentStopReasonText>,
   timedOut: boolean,
+  hint?: string,
 ): WaitResult {
   const sorted = [...targets].sort();
   const satisfiedBy = timedOut
@@ -290,6 +380,7 @@ export function projectResult(
     satisfiedBy,
     changed: changedList,
     members,
+    ...hint === undefined ? {} : { hint },
   };
   if (new TextEncoder().encode(JSON.stringify(result)).byteLength > MAX_RESULT_BYTES) {
     throw new WaitArgumentError("wait result exceeds the output budget; select fewer agents explicitly", "WAIT_RESOURCE_LIMIT");

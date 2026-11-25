@@ -58,14 +58,15 @@ The model calls `wait_subagents` during a turn. It blocks that one tool call
 the call is cancelled.
 
 ```jsonc
-// Wait for the first subagent to change status since this call began.
+// The normal call: wait until any visible subagent changes status since this
+// call began. No `agents` argument — the default already covers your tree.
 {}
 
 // Wait for all of the caller's subagents to have changed.
 { "condition": "all" }
 
-// Wait for two named subagents (paths from the tree root); finish on the
-// first of them to change.
+// Narrowing: wait only on two members (paths from the tree root), so changes
+// from any other running member cannot satisfy this wait.
 { "agents": ["review/checker", "builder"], "condition": "any" }
 
 // Wait until every named subagent is inactive (idle mode; already-inactive
@@ -76,9 +77,15 @@ the call is cancelled.
 { "timeout_ms": 300000 }
 ```
 
-- `agents` — omit to wait on every visible subagent; otherwise a non-empty list
-  of full names (slash paths from the root, e.g. `reviewer/checker`) or Session
-  ids. The caller and the root (`lead`) are never valid targets.
+- `agents` — optional narrowing filter, and omitting it is the normal case: the
+  wait already covers every visible subagent. Pass it only when other
+  concurrently running members must not wake you, because a change from a
+  member you did not list will not satisfy the wait — the call can then time
+  out while your tree actually progressed. A non-empty list of full names
+  (slash paths from the root, e.g. `reviewer/checker`) or Session ids. The
+  caller and the root (`lead`) are never valid targets. Naming exactly every
+  visible member is the same wait as omitting `agents`; the result then carries
+  a `hint` saying so.
 - `event` — `change` (default) means a target must change from the snapshot
   taken when the call began; `idle` means it must reach `inactive`.
 - `condition` — `any` (default) finishes on the first satisfying target; `all`
@@ -89,7 +96,11 @@ the call is cancelled.
 The result reports `condition`, `event`, `timedOut`, the members that satisfied
 the wait (`satisfiedBy`), every member that changed (`changed`), and each
 waited-on member's latest status (`members`), including the terminal
-`stopReason` when the wait observed that member's `subagent/end` edge.
+`stopReason` when the wait observed that member's `subagent/end` edge. An
+optional `hint` appears only when an explicit `agents` list named every visible
+member: "agents matched every visible member; omit agents unless you need to
+ignore other members". It annotates the call; it never changes what was waited
+on.
 
 The deadline starts when the call starts, so it covers tree discovery too. If
 discovery has not finished when the deadline fires, the result is
