@@ -33,7 +33,7 @@ export interface ServedClient {
   readonly servedSha256: string;
   /** Client exports the served factory registered. */
   readonly exports: readonly string[];
-  /** The keyed main page and sidebar panel the bundle registers. */
+  /** The slot contributions the bundle registers, in the form the gate asserts. */
   readonly seats: readonly string[];
 }
 
@@ -150,10 +150,25 @@ export function bootManifest(html: string): { modules: BootRow[] } {
 export function factoryFacts(source: string): { exports: readonly string[]; seats: readonly string[]; inject: readonly string[]; optionalScopes: readonly string[] } {
   if (!source.includes("__ModuleLoader__")) fail("the served client bundle is not a page module factory");
   const exports = ["apply", "inject"].filter(name => new RegExp(`\\b${name}\\b`, "u").test(source)).sort();
+  // What this plugin contributes, read from the served bytes. The surface is ONE
+  // `conversation.view` entry — a tab in the Host's own conversation strip — with id
+  // `ensemble`. The old keyed `main` page and the `sidebar.panellist` row were deleted with
+  // it, so asserting them here would demand that the shipped bundle contain a registration
+  // the product no longer makes: a gate that fails a correct artifact.
+  //
+  // Each fact is matched as a *pair* of nearby literals rather than one bare word, because
+  // the bundle is minified and `"main"` also occurs as an element name (`jsx("main")`).
+  // Requiring the slot name and the entry id together is what makes the match mean "this
+  // factory registers that contribution" instead of "this string occurs somewhere".
   const seats: string[] = [];
-  if (/["']main["']/u.test(source) && /key:\s*["']ensemble["']/u.test(source)) seats.push("main:keyed(ensemble)");
-  if (/sidebar\.panellist/u.test(source)) seats.push("sidebar.panellist");
-  if (!seats.includes("main:keyed(ensemble)")) fail("the served client bundle does not register the keyed main page");
+  const registersView = /["']conversation\.view["']/u.test(source);
+  const namesEnsembleEntry = /id:\s*["']ensemble["']/u.test(source);
+  if (registersView && namesEnsembleEntry) seats.push("conversation.view:ensemble");
+  if (!seats.includes("conversation.view:ensemble")) {
+    fail(registersView
+      ? "the served client bundle registers conversation.view but no entry with id 'ensemble'"
+      : "the served client bundle does not register a conversation.view entry");
+  }
 
   // Three different things in this bundle are spelled `inject`, and confusing them is a
   // real trap: the module-level export (services this plugin needs *before* it applies),

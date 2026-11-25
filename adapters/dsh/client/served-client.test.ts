@@ -62,24 +62,42 @@ describe("delivered code", () => {
 });
 
 describe("factory facts", () => {
-  test("a real factory reports its exports and both seats", () => {
-    const facts = factoryFacts(factory(`const inject=["slots","remote"];function apply(ctx){};ctx.slots.register({name:"main",key:"ensemble"});ctx.slots.register({name:"sidebar.panellist",id:"ensemble"});exports.inject=inject;exports.apply=apply;`));
+  /** A factory body that registers the shipped surface: one conversation-view tab. */
+  const view = (extra = ""): string =>
+    `const inject=["slots","remote"];function apply(ctx){};ctx.slots.register({name:"conversation.view",id:"ensemble",order:50,label:()=>"Ensemble"},Workspace);${extra}`;
+
+  test("a real factory reports its exports and its conversation-view seat", () => {
+    const facts = factoryFacts(factory(view()));
     expect(facts.exports).toEqual(["apply", "inject"]);
-    expect(facts.seats).toEqual(["main:keyed(ensemble)", "sidebar.panellist"]);
+    expect(facts.seats).toEqual(["conversation.view:ensemble"]);
   });
 
   test("a bundle that is not a page module factory is refused", () => {
     expect(() => factoryFacts("export function apply() {}")).toThrow(/page module factory/u);
   });
 
-  test("a factory without the keyed main page is refused, not silently accepted", () => {
-    expect(() => factoryFacts(factory(`function apply(){};ctx.slots.register({name:"sidebar.panellist"});`))).toThrow(/keyed main page/u);
+  test("a factory that registers no conversation.view entry is refused, not silently accepted", () => {
+    expect(() => factoryFacts(factory(`function apply(){};ctx.slots.register({name:"sidebar.panellist"});`)))
+      .toThrow(/does not register a conversation\.view entry/u);
   });
 
-  test("the sidebar panel is reported when present and omitted when absent", () => {
-    const withPanel = factoryFacts(factory(`name:"main",key:"ensemble";ctx.slots.register({name:"sidebar.panellist"});`));
-    expect(withPanel.seats).toContain("sidebar.panellist");
-    const withoutPanel = factoryFacts(factory(`name:"main",key:"ensemble";`));
-    expect(withoutPanel.seats).toEqual(["main:keyed(ensemble)"]);
+  test("a conversation.view registration for another id does not satisfy the seat", () => {
+    // The id is half the contract: another plugin's tab is not this plugin's contribution.
+    expect(() => factoryFacts(factory(`function apply(){};ctx.slots.register({name:"conversation.view",id:"trajectory"});`)))
+      .toThrow(/'ensemble'/u);
+  });
+
+  test("the deleted surfaces are not reported as seats", () => {
+    // A negative assertion on purpose: the old keyed `main` page and the sidebar row were
+    // removed with the redesign, so a bundle that still advertised them would be the
+    // regression this gate exists to catch.
+    const facts = factoryFacts(factory(view(`ctx.slots.register({name:"main",key:"old"});`)));
+    expect(facts.seats).toEqual(["conversation.view:ensemble"]);
+  });
+
+  test("a jsx element named 'main' is not mistaken for a slot registration", () => {
+    // The bundle is minified and `"main"` is also an element name; only the slot+id pair counts.
+    const facts = factoryFacts(factory(view(`return jsx("main",{children:null});`)));
+    expect(facts.seats).toEqual(["conversation.view:ensemble"]);
   });
 });
