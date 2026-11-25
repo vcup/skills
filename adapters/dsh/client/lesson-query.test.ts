@@ -5,7 +5,7 @@
  * rejected for a missing required object while the UI shows an optional field.
  */
 import { describe, expect, test } from "bun:test";
-import { lessonQuery } from "./workspace.tsx";
+import { lessonQuery } from "./query-builder.ts";
 
 describe("lesson query construction", () => {
   test("blank task input still sends a task_context with all three empty arrays", () => {
