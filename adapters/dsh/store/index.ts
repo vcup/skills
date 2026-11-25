@@ -28,6 +28,33 @@ function operationId(value:string):void {if(typeof value!=="string"||value.trim(
 function id(value:string):string {if(!ID.test(value))throw new StoreFault("invalid_input","invalid opaque archive identity");return value;}
 function receiptPath(actor:C.Actor|C.ActorIdentity,key:string):string{return `receipts/${digest(C.actorKey(actor))}/${digest(key)}.json`;}
 function requestDigest(command:unknown):string{return digest(canonicalJson(command));}
+/**
+ * The active binding's descriptor, for a catalogue row a browser reads.
+ *
+ * The gap this closes: the owner `projects` catalogue carried only `binding_id`, so a Client
+ * could see that a project *had* a binding but never which native Workspace it mapped to -
+ * making "this Session's Workspace, therefore this project" unanswerable from the browser,
+ * which is the one join the session-scoped tab needs.
+ *
+ * The rule is **exactly one active binding or nothing**, deliberately not
+ * `find(b => b.active)`. Zero active bindings means the project is unbound (a rebuild
+ * publishes `bindings: []`); several means the project is genuinely `binding_ambiguous`
+ * (`readTarget` refuses it). Both are states the reader must *see*, so the row claims neither
+ * a binding nor a guess: picking the first of two would silently attribute a project to one
+ * of two workspaces, which is exactly the silent choice this must not make.
+ *
+ * Only the three facts a join needs. `worldIdentity`, `nativeSessionRef` and `baseline` stay
+ * Host-side: `nativeSessionRef` names a Session, and this row is readable by any owner, so
+ * republishing it would widen a projection for no reader's need.
+ * @param snapshot - the project's current authorized snapshot.
+ * @returns the descriptor field, or an empty object when no single binding is active.
+ */
+export function catalogueBinding(snapshot:C.Snapshot):{readonly binding?:C.ProjectBindingDescriptor}{
+ const active=snapshot.bindings.filter(b=>b.active);
+ if(active.length!==1)return {};
+ const binding=active[0]!;
+ return {binding:{native_workspace_ref:binding.nativeWorkspaceRef,canonical_address:binding.canonicalAddress,active:true}};
+}
 function withoutRevision(snapshot:C.Snapshot):Omit<C.Snapshot,"revision"|"objectHistory">{const {revision:_r,objectHistory:_h,...stored}=snapshot;return stored;}
 function ensureSize(value:unknown,limit:number):void{if(encoder.encode(JSON.stringify(value)).length>limit)throw new StoreFault("budget_exceeded","complete request/response exceeds the configured UTF-8 byte budget");}
 
@@ -398,7 +425,7 @@ export class ArchiveRegistry implements C.ArchiveInterface {
    const current_owner:Extract<C.ActorIdentity,{kind:"owner"}>={
     kind:"owner",ownerId:actor.ownerId,hostAuthorityId:actor.hostAuthorityId,
    };
-   const entries=existsSync(join(this.#root,"registry.json"))?await this.#registry(signal,async r=>r.entries.slice()):[];const projects:C.ProjectSummary[]=[];for(const e of entries)await this.#kernel.withLock(this.#path(e),signal,async(signal)=>{const s=await this.#current(e,signal);projects.push({project_id:s.projectId,title:s.title,read_revision:s.revision,authorization_epoch:s.policy.epoch,capabilities:["read","write","owner"],...(s.bindings.find(b=>b.active)?{binding_id:s.bindings.find(b=>b.active)!.bindingId}:{})});});return C.success({capabilities:["archive","work","learn","read"],root_handles:[this.#options.rootHandle??"default"],source_handles:[],destination_handles:[],current_owner,projects});}catch(e){return asFailure(e);}
+   const entries=existsSync(join(this.#root,"registry.json"))?await this.#registry(signal,async r=>r.entries.slice()):[];const projects:C.ProjectSummary[]=[];for(const e of entries)await this.#kernel.withLock(this.#path(e),signal,async(signal)=>{const s=await this.#current(e,signal);projects.push({project_id:s.projectId,title:s.title,read_revision:s.revision,authorization_epoch:s.policy.epoch,capabilities:["read","write","owner"],...(s.bindings.find(b=>b.active)?{binding_id:s.bindings.find(b=>b.active)!.bindingId}:{}),...catalogueBinding(s)});});return C.success({capabilities:["archive","work","learn","read"],root_handles:[this.#options.rootHandle??"default"],source_handles:[],destination_handles:[],current_owner,projects});}catch(e){return asFailure(e);}
  }
  #configuration(root:string,name:string,value?:unknown):unknown {
   if(!/^[a-z][a-z0-9_-]{0,63}$/.test(name))throw new StoreFault("invalid_input","invalid owner configuration namespace");
@@ -409,7 +436,7 @@ export class ArchiveRegistry implements C.ArchiveInterface {
  }
  async projects(actor:C.Actor,_query:C.Query,signal:AbortSignal):Promise<C.Result<C.ReadPage>> {
   try{if(actor.kind==="owner")this.#owner(actor);const entries=await this.#registry(signal,async r=>r.entries.slice());const items:C.ProjectSummary[]=[];
-   for(const entry of entries)await this.#kernel.withLock(this.#path(entry),signal,async signal=>{const s=await this.#current(entry,signal);try{this.#readAllowed(actor,s);}catch(e){if(e instanceof StoreFault&&e.code==="not_authorized")return;throw e;}items.push({project_id:s.projectId,title:s.title,read_revision:s.revision,authorization_epoch:s.policy.epoch,capabilities:entry.readOnly?["read"]:["read","write"],...(s.bindings.find(b=>b.active)?{binding_id:s.bindings.find(b=>b.active)!.bindingId}:{})});});
+   for(const entry of entries)await this.#kernel.withLock(this.#path(entry),signal,async signal=>{const s=await this.#current(entry,signal);try{this.#readAllowed(actor,s);}catch(e){if(e instanceof StoreFault&&e.code==="not_authorized")return;throw e;}items.push({project_id:s.projectId,title:s.title,read_revision:s.revision,authorization_epoch:s.policy.epoch,capabilities:entry.readOnly?["read"]:["read","write"],...(s.bindings.find(b=>b.active)?{binding_id:s.bindings.find(b=>b.active)!.bindingId}:{}),...catalogueBinding(s)});});
    // A catalog is explicitly a collection of per-project snapshots, never a fabricated Git commit.
    const page:C.ReadPage={project_id:"catalog",read_revision:`catalog:${digest(canonicalJson(items))}`,authorization_epoch:0,items,completeness:"complete"};ensureSize(C.success(page),DEFAULT_LIMITS.response_bytes);return C.success(page);
   }catch(e){return asFailure(e);}
