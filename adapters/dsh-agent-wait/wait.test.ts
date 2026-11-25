@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  AGENTS_DESCRIPTION,
+  defaultTargets,
   isSatisfied,
   MAX_TIMER_DELAY_MS,
   MAX_TARGETS,
@@ -8,7 +10,10 @@ import {
   narrowStopReason,
   normalizeArguments,
   projectResult,
+  TOOL_DESCRIPTION,
   WaitArgumentError,
+  WHOLE_TREE_HINT,
+  wholeTreeHint,
   type MemberStatus,
 } from "./wait.ts";
 
@@ -154,4 +159,99 @@ test("target and rendered-result budgets fail explicitly instead of truncating",
   expect(result.members).toHaveLength(MAX_TARGETS);
   expect(new TextEncoder().encode(JSON.stringify(result)).byteLength).toBeLessThanOrEqual(MAX_RESULT_BYTES);
   expect(() => projectResult({ event: "idle", condition: "all" }, ["x".repeat(MAX_RESULT_BYTES)], new Set(), new Map(), new Map(), false)).toThrow(/output budget/);
+});
+
+describe("model-facing description — default call first, agents as narrowing", () => {
+  test("the description advertises the no-argument default", () => {
+    expect(TOOL_DESCRIPTION).toContain("by default");
+    expect(TOOL_DESCRIPTION).toContain("call it with no arguments");
+    expect(TOOL_DESCRIPTION).toContain("`event`, `condition`, or `timeout_ms`");
+  });
+
+  test("the description names narrowing as agents' purpose and its failure mode", () => {
+    expect(TOOL_DESCRIPTION).toContain("narrowing filter");
+    expect(TOOL_DESCRIPTION).toContain("unlisted member");
+    expect(TOOL_DESCRIPTION).toContain("time out");
+    // The selector-first phrasing is exactly what got the parameter filled in.
+    expect(TOOL_DESCRIPTION).not.toContain("selected subagents");
+    expect(TOOL_DESCRIPTION).not.toContain("subagents to wait on");
+  });
+
+  test("the description keeps the observe-never-deliver boundary", () => {
+    expect(TOOL_DESCRIPTION).toContain("It observes, never delivers, messages");
+  });
+
+  test("the agents parameter reads as optional narrowing and keeps the accepted forms", () => {
+    expect(AGENTS_DESCRIPTION).toContain("Optional narrowing filter");
+    expect(AGENTS_DESCRIPTION).toContain("Omit it in the normal case");
+    expect(AGENTS_DESCRIPTION).toContain("must not wake");
+    expect(AGENTS_DESCRIPTION).toContain('path from the tree root, e.g. "reviewer/checker"');
+    expect(AGENTS_DESCRIPTION).toContain("Session ids");
+    expect(AGENTS_DESCRIPTION).toContain("The caller and the root (lead) are never valid targets");
+    expect(AGENTS_DESCRIPTION).not.toContain("Omit to wait on every visible subagent.");
+  });
+});
+
+describe("wholeTreeHint — equivalent selections are reported, real narrowing is silent", () => {
+  const whole = ["alpha", "beta"];
+
+  test("an explicit list equal to the whole tree is the omitted default, so it hints", () => {
+    expect(wholeTreeHint(true, ["beta", "alpha"], whole)).toBe(WHOLE_TREE_HINT);
+  });
+
+  test("a genuinely narrowed list gets no hint", () => {
+    expect(wholeTreeHint(true, ["alpha"], whole)).toBeUndefined();
+  });
+
+  test("a superset cannot be satisfied as equal and gets no hint", () => {
+    expect(wholeTreeHint(true, ["alpha", "beta", "gamma"], whole)).toBeUndefined();
+  });
+
+  test("omitting agents is already the default, so it never hints", () => {
+    expect(wholeTreeHint(false, whole, whole)).toBeUndefined();
+  });
+});
+
+describe("projectResult — the hint annotates and never changes the outcome", () => {
+  const args = { condition: "any", event: "change" } as const;
+  const latest = new Map<string, MemberStatus>([["a", "inactive"]]);
+
+  test("an omit-agents call and an all-members call are satisfied identically", () => {
+    // Same status change, same targets: the default set and the explicit
+    // whole-tree list must produce the same satisfaction outcome.
+    const byDefault = projectResult(args, ["a"], new Set(["a"]), latest, new Map(), false);
+    const narrowed = projectResult(args, ["a"], new Set(["a"]), latest, new Map(), false, undefined);
+    expect(byDefault).toEqual(narrowed);
+    expect(byDefault.satisfiedBy).toEqual(["a"]);
+    expect("hint" in byDefault).toBe(false);
+  });
+
+  test("the hint is present when set and leaves every other field untouched", () => {
+    const plain = projectResult(args, ["a"], new Set(["a"]), latest, new Map(), false);
+    const hinted = projectResult(args, ["a"], new Set(["a"]), latest, new Map(), false, WHOLE_TREE_HINT);
+    expect(hinted.hint).toBe(WHOLE_TREE_HINT);
+    const { hint, ...rest } = hinted;
+    expect(rest).toEqual(plain);
+    expect(hint).toBe(WHOLE_TREE_HINT);
+  });
+});
+
+describe("defaultTargets — the default is the whole tree minus root and caller", () => {
+  test("every visible member except lead and the caller is the default target set", () => {
+    expect(defaultTargets(["lead", "self", "alpha", "beta"], "self")).toEqual(["alpha", "beta"]);
+  });
+
+  test("naming exactly every visible member is the same selection the default yields", () => {
+    const visible = ["lead", "self", "alpha", "beta"];
+    const defaults = defaultTargets(visible, "self");
+    // An explicit list of exactly those members, in any order, is the default.
+    expect([...defaults].reverse()).toEqual(["beta", "alpha"]);
+    expect(wholeTreeHint(true, ["beta", "alpha"], defaults)).toBe(WHOLE_TREE_HINT);
+    // Narrowing to one member is not: the wait would ignore beta entirely.
+    expect(wholeTreeHint(true, ["alpha"], defaults)).toBeUndefined();
+  });
+
+  test("a tree with only the root and the caller yields an empty default", () => {
+    expect(defaultTargets(["lead", "self"], "self")).toEqual([]);
+  });
 });

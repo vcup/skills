@@ -24,11 +24,21 @@ never busy-loops.
 
 Parameters:
 
-- `agents?` — full names (slash paths from the tree root) or Session ids; omit
-  for every visible subagent. The caller and `lead` are never valid targets.
+- `agents?` — optional **narrowing** filter; omit it for the normal call. The
+  default already waits on every visible subagent. Pass it only when other
+  concurrently running members must not wake you: a change from an unlisted
+  member does not satisfy the wait, so a needless narrowing can time out while
+  the tree progressed. Entries are full names (slash paths from the tree root)
+  or Session ids. The caller and `lead` are never valid targets. Naming exactly
+  every visible member equals omitting it, and reports a `hint`.
 - `event?` — `change` (default) or `idle`.
 - `condition?` — `any` (default) or `all`.
 - `timeout_ms?` — positive integer, or omit/`null` for unbounded.
+
+The model-facing `description` and the `agents` description are owned by
+[wait.ts](wait.ts) (`TOOL_DESCRIPTION`, `AGENTS_DESCRIPTION`) so the plain test
+program can assert them. They are ordered default-first on purpose: describing
+`agents` as a selector made models fill it in mechanically.
 
 Semantics that matter:
 

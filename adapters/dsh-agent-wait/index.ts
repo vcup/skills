@@ -42,7 +42,9 @@ import type {
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { INJECT, TOOL_NAME } from "./meta.ts";
 import {
+  AGENTS_DESCRIPTION,
   assertTargetBudget,
+  defaultTargets as defaultTargetNames,
   MAX_ACTIVE_WAITS,
   MAX_DISCOVERY_ENTRIES,
   MAX_OBSERVED_AGENTS,
@@ -51,7 +53,9 @@ import {
   normalizeArguments,
   projectResult,
   ROOT_NAME,
+  TOOL_DESCRIPTION,
   WaitArgumentError,
+  wholeTreeHint,
   type MemberStatus,
   type NormalizedWait,
   type SubagentStopReasonText,
@@ -197,14 +201,24 @@ function nameOf(entries: readonly SubagentDescendantListEntry[], id: string): st
  * unsupported catalog row is refused explicitly (`UNREACHABLE_TARGET`) rather
  * than silently waiting forever.
  *
- * @returns the resolved canonical target names in stable order.
+ * An explicit selection that covers exactly the default set is accepted; it is
+ * the same wait with more arguments, so it also carries the informational
+ * `hint` (see {@link wholeTreeHint}) rather than an error or a silent no-op.
+ *
+ * @returns the resolved canonical target names plus the optional hint.
  * @throws WaitArgumentError with a stable code.
  */
-function resolveTargets(observation: Observation, requested: readonly string[] | undefined): readonly string[] {
+function resolveTargets(
+  observation: Observation,
+  requested: readonly string[] | undefined,
+): { readonly targets: readonly string[]; readonly hint?: string } {
   const isCallerName = (key: string): boolean => {
     const member = observation.memberOf(key);
     return member !== undefined && member.name === observation.callersName;
   };
+  /** The selection an omitted `agents` means; used for the default and the hint. */
+  const defaultTargets = (): readonly string[] =>
+    defaultTargetNames(observation.names(), observation.callersName);
 
   if (requested === undefined) {
     // Default selection must not silently drop an unreadable catalog row and
@@ -219,14 +233,14 @@ function resolveTargets(observation: Observation, requested: readonly string[] |
         );
       }
     }
-    const targets = observation.names().filter((name) => name !== ROOT_NAME && !isCallerName(name));
+    const targets = defaultTargets();
     if (targets.length === 0) {
       throw new WaitArgumentError(
         "no subagents to wait on: this tree has no visible member other than the caller",
         "EMPTY_SELECTION",
       );
     }
-    return targets;
+    return { targets };
   }
 
   const resolved: string[] = [];
@@ -269,7 +283,8 @@ function resolveTargets(observation: Observation, requested: readonly string[] |
     seenCanonical.add(name);
     resolved.push(name);
   }
-  return resolved;
+  const hint = wholeTreeHint(true, resolved, defaultTargets());
+  return hint === undefined ? { targets: resolved } : { targets: resolved, hint };
 }
 
 /**
@@ -294,6 +309,7 @@ function waitForChange(
     let selected: Set<SessionId> | undefined;
     const satisfiedIds = new Set<SessionId>();
     let targets: readonly string[] = [];
+    let hint: string | undefined;
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const disposers: (() => void)[] = [];
@@ -331,7 +347,7 @@ function waitForChange(
       if (settled) return;
       try {
         const { changed, latest, stops } = snapshot();
-        const result = projectResult(args, targets, changed, latest, stops, timedOut);
+        const result = projectResult(args, targets, changed, latest, stops, timedOut, hint);
         cleanup(); resolve(result);
       } catch (error) { fail(error); }
     };
@@ -382,7 +398,9 @@ function waitForChange(
       disposers.push(ctx.on("agent/disposed", ({ agent }: { agent: Agent }) => observe(agent.id, "unavailable")));
       void observeTree(ctx, caller, discovery.signal).then(observation => {
         if (settled) return;
-        targets = resolveTargets(observation, requested);
+        const selection = resolveTargets(observation, requested);
+        targets = selection.targets;
+        hint = selection.hint;
         assertTargetBudget(targets);
         selected = new Set();
         for (const name of targets) {
@@ -418,40 +436,32 @@ export function apply(ctx: Context): void {
   ctx.tools.register(
     defineTool({
       name: TOOL_NAME,
-      description:
-        "Wait for a subagent tree change without ending your turn. Blocks until any or all of the " +
-        "selected subagents change status since this call began (running→inactive, inactive→running, " +
-        "disposal, or unreachable), or until they are all inactive with event=idle. " +
-        "`agents` defaults to every visible subagent (the caller and the root are excluded). " +
-        "`timeout_ms` omitted or null waits without a deadline; the deadline starts when the call " +
-        "starts and the call is cancellable. Returns which members changed (a change is latched even " +
-        "if the status later reverts) and each member's latest status. It observes, never delivers, " +
-        "messages: use send_message to act.",
+      description: TOOL_DESCRIPTION,
       parameters: {
         agents: {
           type: "array",
           items: { type: "string" },
-          description:
-            "Full names (path from the tree root, e.g. \"reviewer/checker\") or Session ids of the " +
-            "subagents to wait on. Omit to wait on every visible subagent. The caller and the root " +
-            "(lead) are never valid targets.",
+          description: AGENTS_DESCRIPTION,
         },
         event: {
           type: "string",
           enum: ["change", "idle"],
           description:
-            "change (default): each target must change from its baseline at least once. idle: each target must reach inactive.",
+            "Optional. change (default): a target must change from its baseline at least once. " +
+            "idle: a target must reach inactive.",
         },
         condition: {
           type: "string",
           enum: ["any", "all"],
           description:
-            "any (default): satisfied by the first target change. all: every target must have changed at least once.",
+            "Optional. any (default): the first satisfying target satisfies the wait. all: every " +
+            "target must satisfy it.",
         },
         timeout_ms: {
           oneOf: [{ type: "integer" }, { type: "null" }],
           description:
-            `Deadline in milliseconds, from 1 to ${MAX_TIMER_DELAY_MS}; omit or null to wait without a deadline.`,
+            `Optional deadline in milliseconds, from 1 to ${MAX_TIMER_DELAY_MS}; omit or null to ` +
+            "wait without a deadline.",
         },
       },
       output: {
@@ -484,6 +494,7 @@ export function apply(ctx: Context): void {
               },
               required: true,
             },
+            hint: { type: "string" },
           },
         },
         render: (_args, value) => [{ type: "text", text: JSON.stringify(value) }],
