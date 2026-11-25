@@ -13,7 +13,7 @@
  * What it therefore proves, and what it does not:
  *
  * - proves: cookie-authenticated page load, the shipped Client entry composing
- *   into the official sidebar and main seats, real project listing/selection,
+ *   into the official conversation-view tab strip, real project listing/selection,
  *   real fixed-revision reads, one real owner write observed through the GUI, the
  *   read revision advancing, and a real authorization loss (the Host stops
  *   accepting the cookie) clearing cached state and disabling management.
@@ -209,7 +209,7 @@ interface Check { readonly name: string; readonly detail: string }
  * second control with the same label. Clicking the wrong one looks exactly like a
  * product failure ("the preview never appeared"), so the search is scoped to
  * `.ensemble-workspace` first and only falls back to the whole document for the
- * sidebar entry that opens the workspace.
+ * tab that opens the pane.
  * @param page - real page.
  * @param text - visible label or accessible name.
  */
@@ -341,23 +341,52 @@ async function visibleText(page: Page): Promise<string> {
 /**
  * Wait until the shipped UI has rendered the Ensemble workspace. The page is the
  * Host's own; nothing here injects a slot, a shell or a Remote.
+ *
+ * The panel is a **conversation-view tab**, not a sidebar row and not a main panel: it appears in
+ * the strip for the session being viewed, and it only exists once that session is non-blank
+ * (`hideChrome` is `blank`, ConversationHeader.tsx:26 — a blank session renders no strip at all).
+ * So this waits for the strip, then for a tab labelled Ensemble in it, then clicks that tab and
+ * requires the pane.
+ *
+ * The click is the tab button itself, which the strip renders as `role="tab"` inside
+ * `[data-conversation-tabs]` (ConversationSession.tsx:226-243). `clickLabel` is still used for the
+ * controls inside the pane, but not here: "Ensemble" is also a substring of other shell labels, so
+ * a name-scoped search over the whole document can pick the wrong node. A `[role=tab]` whose text
+ * is exactly the label cannot.
  * @param page - real page.
  */
 async function openWorkspace(page: Page): Promise<void> {
   await page.waitForFunction(() => (document.getElementById("root")?.childElementCount ?? 0) > 0, { timeout: 60_000 });
-  // The sidebar panel list is a row of icon-only buttons whose name lives in
-  // `aria-label`; with the sidebar collapsed their text content is empty, so
-  // waiting on visible text would time out on a perfectly good shell.
-  await page.waitForFunction(() => {
-    const named = (element: Element): string => (element.getAttribute("aria-label") ?? element.textContent ?? "").trim();
-    return [...document.querySelectorAll("[aria-label], button, a")].some(element => named(element) === "Ensemble");
-  }, { timeout: 60_000 });
-  // Selecting a main panel can re-render the whole frame, so the click may tear
-  // down the execution context under us. Retry once against the fresh document
-  // instead of reporting a rendering failure that never happened.
+  // A blank session has no strip; the caller's journey must have produced a non-blank one before
+  // this is called, and saying so here is better than a 60 s timeout with no diagnosis.
+  try {
+    await page.waitForFunction(() => document.querySelector("[data-conversation-tabs]") !== null, { timeout: 60_000 });
+  } catch (error) {
+    const seen = await page.evaluate(() => ({
+      text: document.body.innerText.slice(0, 300),
+      tabs: [...document.querySelectorAll("[role=tab]")].map(tab => (tab.textContent ?? "").trim()),
+    })).catch(() => "page gone");
+    throw new Error(`the conversation tab strip never rendered (a blank session renders none); page state: ${JSON.stringify(seen)} | ${String(error)}`);
+  }
+  // Selecting a view re-renders the strip and the body, so the click may tear down the execution
+  // context under us. Retry once against the fresh document instead of reporting a rendering
+  // failure that never happened.
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      await clickLabel(page, "Ensemble");
+      await page.evaluate(() => {
+        const tab = [...document.querySelectorAll<HTMLElement>('[data-conversation-tabs] [role="tab"]')]
+          .find(candidate => (candidate.textContent ?? "").trim() === "Ensemble");
+        if (tab === undefined) throw new Error(`no conversation-view tab labelled Ensemble; saw ${JSON.stringify([...document.querySelectorAll('[data-conversation-tabs] [role="tab"]')].map(item => (item.textContent ?? "").trim()))}`);
+        tab.click();
+      });
+      // `aria-selected` is the strip's own statement that this tab is the active view, so it is
+      // asserted before the pane is: a mounted pane under an unselected tab would mean the strip
+      // and the body disagree.
+      await page.waitForFunction(() => {
+        const tab = [...document.querySelectorAll('[data-conversation-tabs] [role="tab"]')]
+          .find(candidate => (candidate.textContent ?? "").trim() === "Ensemble");
+        return tab !== undefined && tab.getAttribute("aria-selected") === "true";
+      }, { timeout: 30_000 });
       await page.waitForFunction(() => document.querySelector(".ensemble-workspace") !== null, { timeout: 30_000 });
       return;
     } catch (error) {
@@ -616,7 +645,7 @@ export async function verify(options: Options): Promise<{ status: "passed" | "fa
     checks.push({ name: "boot-modals-dismissed", detail: `closed ${JSON.stringify(closed)} with real pointer clicks; #root is no longer inert` });
 
     await openWorkspace(page);
-    checks.push({ name: "official-seats", detail: "shipped Client entry opened from the official sidebar panel list into the keyed main seat" });
+    checks.push({ name: "official-seats", detail: "shipped Client entry opened from the official conversation-view tab strip into its own view body" });
 
     // Both journeys end at the same result shape: one project and one committed
     // revision, reached either by initializing a fresh archive or by using an
