@@ -1,4 +1,5 @@
 import { ClientFailure, decodeDestinations, decodePage, decodeOwner, failureOf, json, record, unwrap, type ArchiveRemote, type WatchHandle, type Failure, type Fields, type Page, type ProjectCard, type Query, type OwnerContext } from "./protocol.ts";
+import type { ActorIdentity } from "../../../modules/ensemble/contracts.ts";
 
 export type View = "work" | "materials" | "reading" | "lessons" | "history" | "projects" | "maintenance";
 /**
@@ -17,6 +18,171 @@ export interface Preview {
   readonly authorization_epoch: number;
   readonly revision: string;
 }
+/** The archive identity a backup records and a restore candidate preserves. */
+export interface HistoryIdentity {
+  readonly archiveId: string;
+  readonly head: string;
+  readonly format: string;
+  readonly renderer: string;
+}
+/**
+ * The Host's own verified backup description (`ensemble-backup/v1`).
+ *
+ * This is what `history.backup` returns on success — **not** a `Receipt`. It names
+ * the archive identity, the backed-up revision, the bundle bytes and the refs the
+ * bundle carries, so a reader can verify the published directory without trusting a
+ * commit id the operation never had.
+ */
+export interface BackupManifest {
+  readonly format: "ensemble-backup/v1";
+  readonly identity: HistoryIdentity;
+  readonly bundle: { readonly digest: string; readonly bytes: number };
+  readonly refs: Readonly<Record<string, string>>;
+  readonly externalDependencies: readonly string[];
+  readonly completeness: "complete";
+}
+/**
+ * A read-only quarantine candidate unpacked by `history.restore`.
+ *
+ * `readOnly` is the literal `true` because the Host never returns a writable one
+ * from `restore`: activation is a separate, owner-approved action.
+ */
+export interface QuarantineCandidate {
+  readonly id: string;
+  readonly identity: HistoryIdentity;
+  readonly refs: Readonly<Record<string, string>>;
+  readonly readOnly: true;
+  readonly backupDigest: string;
+}
+/**
+ * What a completed management action actually established.
+ *
+ * Most owner actions commit a new archive revision, and that is the `committed`
+ * variant. Two maintenance actions do **not** commit — `backup` publishes an export
+ * outside the archive, and `restore` produces a quarantined read-only candidate — so
+ * they carry their own payload instead of a fabricated revision. Keeping the three
+ * as one discriminated union is what lets the panel say "the backup was generated"
+ * without inventing a commit, while "unknown outcome" stays unrepresentable as
+ * success: it is `outcome === undefined` plus a held operation key.
+ */
+/** What `export` published: a verified directory of original and view bytes. */
+export interface ExportSummary {
+  readonly revision: string;
+  readonly files: number;
+  readonly digest: string;
+  readonly completeness: "complete";
+}
+/**
+ * The staged inventory `inventory_import` returns.
+ *
+ * It is a *preview*: nothing is committed until `commit_import` presents an approval for
+ * this exact `digest`. `completeness: "partial"` is a real, legal answer — the import is
+ * still stageable, and `exceptions` says what could not be read.
+ */
+export interface ImportInventory {
+  readonly id: string;
+  readonly digest: string;
+  readonly entries: readonly { readonly path: string; readonly exportPath: string }[];
+  readonly completeness: "complete" | "partial";
+  readonly exceptions: readonly string[];
+  readonly totalBytes: number;
+  readonly mappingProposals: readonly string[];
+}
+/**
+ * The owner-visible answer to `diagnose`.
+ *
+ * `diagnose` is a **read**: it fsck's the repository and reports what is there. It commits
+ * nothing, so `revision` below is the head it observed, not a commit this action made.
+ */
+export interface Diagnosis {
+  readonly archiveId: string;
+  readonly revision: string;
+  readonly format: string;
+  readonly renderer: string;
+  readonly paused: boolean;
+  readonly authorizationEpoch: number;
+  readonly bindings: number;
+  readonly grants: number;
+  readonly objects: number;
+  readonly grantIds: readonly {
+    readonly grantId: string;
+    readonly rights: readonly string[];
+    readonly scope: string;
+    readonly revoked: boolean;
+    /**
+     * Who this grant was issued to, when the Host states it.
+     *
+     * Without it a revoke picker sees only ids, and `revoke` matches a grant purely by
+     * `grant_id` — so the owner's own grant and a session's grant are indistinguishable, and
+     * picking the wrong row silently revokes the wrong authorization. Optional because an
+     * older Host omits it; a row without it is shown as unknown rather than guessed.
+     */
+    readonly subject?: ActorIdentity;
+  }[];
+}
+/**
+ * A previewed maintenance plan, to be executed by `maintain` with an owner approval.
+ *
+ * Previewing changes nothing; `digest` is what an approval must name for the execution to be
+ * accepted, and `candidateId` names the backup candidate the plan was computed against.
+ */
+export interface MaintenancePlan {
+  readonly id: string;
+  readonly kind: "gc" | "purge";
+  readonly archiveId: string;
+  readonly revision: string;
+  readonly backupDigest: string;
+  readonly candidateId: string;
+  readonly contentDigests: readonly string[];
+  readonly reason: string;
+  readonly affectedArtifacts: readonly string[];
+  readonly retainedArtifacts: readonly string[];
+  readonly knownReplicas: readonly string[];
+  readonly unconfirmedExternalCopies: true;
+  readonly digest: string;
+}
+/**
+ * The replica configuration `configure_replica` persisted.
+ *
+ * No path and no credential *value*: the record names the approved identity, which is what
+ * the owner needs in order to push.
+ */
+export interface ReplicaRecord {
+  readonly id: string;
+  readonly archiveId: string;
+  readonly expectedIdentity: string;
+  readonly expectedRevision: string | null;
+  readonly state: "configured" | "pushed" | "unknown";
+}
+/**
+ * What a completed management action actually established, discriminated by action.
+ *
+ * The rule this replaces: every action was required to answer with a `Receipt`
+ * (`status: "committed"`, `committed_revision`). Only some actions do — the rest answer with
+ * the payload that *is* their result, so requiring a receipt turned a successful operation
+ * into "outcome unknown" and stranded the panel behind a recovery banner. Each variant below
+ * is decoded strictly from the payload the Host really returns for that action, and no
+ * variant invents a revision for an action that commits none.
+ */
+export type OperationOutcome =
+  /**
+   * A committing action: the receipt's immutable revision.
+   *
+   * `action` is present on the submit path (it is what the caller submitted) and absent on
+   * the receipt-recovery path, because a stored receipt records the operation and its
+   * revision but not the action's name — and inventing one there would be a claim the Host
+   * never made.
+   */
+  | { readonly kind: "committed"; readonly action?: string; readonly revision: string }
+  | { readonly kind: "backup"; readonly action: "backup"; readonly manifest: BackupManifest }
+  | { readonly kind: "restore"; readonly action: "restore"; readonly candidate: QuarantineCandidate }
+  | { readonly kind: "export"; readonly action: "export"; readonly summary: ExportSummary }
+  | { readonly kind: "inventory"; readonly action: "inventory_import"; readonly inventory: ImportInventory }
+  | { readonly kind: "diagnosis"; readonly action: "diagnose"; readonly diagnosis: Diagnosis }
+  | { readonly kind: "plan"; readonly action: "plan_maintenance"; readonly plan: MaintenancePlan }
+  | { readonly kind: "replica"; readonly action: "configure_replica"; readonly replica: ReplicaRecord }
+  | { readonly kind: "push"; readonly action: "push_replica"; readonly pushedRevision: string }
+  | { readonly kind: "fetch"; readonly action: "fetch_replica"; readonly candidateId: string; readonly head: string };
 export interface Snapshot {
   readonly connected: boolean;
   readonly watching: boolean;
@@ -40,6 +206,17 @@ export interface Snapshot {
   readonly preview?: Preview;
   readonly submitting: boolean;
   readonly result?: Fields;
+  /**
+   * What the last completed management action actually established.
+   *
+   * `result` stays the Host's raw payload (so an "advanced" disclosure and existing
+   * consumers keep working). This field is the *interpreted* fact, decoded strictly per
+   * action: a committing action reports its revision, while `backup`/`restore` report
+   * their own payloads rather than a revision they never had. Absent means no settled
+   * success — either nothing ran yet, or the outcome is unconfirmed and the operation
+   * key is held for receipt recovery.
+   */
+  readonly outcome?: OperationOutcome;
   readonly newer_revision?: string;
   readonly uncertain_operation?: string;
   readonly uncertain_project?: string;
@@ -81,6 +258,463 @@ export interface Snapshot {
 const initial = (): Snapshot => ({ connected: false, watching: false, status: "disconnected", projects: [], view: "work", loading: false, submitting: false });
 const unauthorized = (code: string): boolean => ["not_authorized", "owner_required", "authorization_changed", "permission_denied"].includes(code);
 
+/** 40- or 64-hex commit identity, exactly as the archive writes it. */
+const COMMIT_HEX = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+/** A SHA-256 digest, as `digestBytes` produces. */
+const DIGEST_HEX = /^[a-f0-9]{64}$/;
+/** The only candidate id shape `history.candidate()` mints. */
+const CANDIDATE_ID = /^candidate_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** The ref grammar the kernel itself enforces (`#refName`). */
+const HISTORY_REF = /^refs\/[A-Za-z0-9_./-]+$/;
+
+/**
+ * Whether a ref name is one the archive kernel would have written.
+ *
+ * Mirrors `ArchiveKernel#refName` exactly, including the two rules a permissive character
+ * class misses: no `..` anywhere in the name, and no segment that starts with `.` or ends
+ * with `.lock`. A ref such as `refs/../escape` is a path traversal dressed as a ref, so a
+ * payload carrying one is refused rather than compared against the archive's own refs.
+ * @param name - the ref name to check.
+ * @returns true only for a name the kernel accepts.
+ */
+function isKernelRef(name: string): boolean {
+  if (!HISTORY_REF.test(name)) return false;
+  if (name.includes("..")) return false;
+  return name.split("/").every(segment => !segment.startsWith(".") && !segment.endsWith(".lock"));
+}
+
+/**
+ * Read a closed record: every required key present and nothing else.
+ *
+ * Closed on purpose. These two payloads are the whole evidence that a backup exists or
+ * that a restore candidate was unpacked; accepting an unknown key would mean accepting a
+ * shape this Client cannot reason about, and ignoring it would hide the disagreement. A
+ * malformed payload is therefore not "committed with extras" — it is undecodable, which
+ * leaves the operation unconfirmed and the recovery path intact.
+ * @param value - the decoded wire value.
+ * @param required - keys that must be present.
+ * @param optional - keys that may be present.
+ * @returns the record, or undefined when the shape is wrong.
+ */
+function closedRecord(value: unknown, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> | undefined {
+  if (!record(value)) return undefined;
+  for (const key of required) if (!(key in value)) return undefined;
+  for (const key of Object.keys(value)) if (!required.includes(key) && !optional.includes(key)) return undefined;
+  return value;
+}
+
+/**
+ * The archive identity both history payloads carry.
+ * @param value - the `identity` field.
+ * @returns the identity, or undefined when any part is missing or malformed.
+ */
+function decodeHistoryIdentity(value: unknown): HistoryIdentity | undefined {
+  const identity = closedRecord(value, ["archiveId", "head", "format", "renderer"]);
+  if (identity === undefined) return undefined;
+  const { archiveId, head, format, renderer } = identity;
+  if (typeof archiveId !== "string" || archiveId === "") return undefined;
+  if (typeof head !== "string" || !COMMIT_HEX.test(head)) return undefined;
+  if (typeof format !== "string" || format === "") return undefined;
+  if (typeof renderer !== "string" || renderer === "") return undefined;
+  return { archiveId, head, format, renderer };
+}
+
+/**
+ * Decode the refs a backup bundle carries.
+ *
+ * A complete backup of a real archive always names at least one ref (the business ref the
+ * kernel publishes), so an empty map is refused rather than read as "no history".
+ * @param value - the `refs` field.
+ * @returns the refs, or undefined when malformed or empty.
+ */
+function decodeHistoryRefs(value: unknown): Readonly<Record<string, string>> | undefined {
+  if (!record(value) || Array.isArray(value)) return undefined;
+  const entries = Object.entries(value);
+  if (entries.length === 0) return undefined;
+  const refs: Record<string, string> = {};
+  for (const [name, oid] of entries) {
+    if (!isKernelRef(name) || typeof oid !== "string" || !COMMIT_HEX.test(oid)) return undefined;
+    refs[name] = oid;
+  }
+  return refs;
+}
+
+/**
+ * Strictly decode a `history.backup` success payload (`ensemble-backup/v1`).
+ *
+ * This is deliberately not "any object with an identity": the bundle digest and byte count
+ * are what a reviewer verifies the published directory against, and `completeness` is what
+ * claims the export is the whole history. A payload missing any of them is not a backup
+ * this Client can report as generated.
+ * @param value - the Host's `manage` value for `action: "backup"`.
+ * @returns the manifest, or undefined when it is not a complete v1 manifest.
+ */
+export function decodeBackupManifest(value: unknown): BackupManifest | undefined {
+  const manifest = closedRecord(value, ["format", "identity", "bundle", "refs", "externalDependencies", "completeness"]);
+  if (manifest === undefined) return undefined;
+  if (manifest.format !== "ensemble-backup/v1") return undefined;
+  if (manifest.completeness !== "complete") return undefined;
+  const identity = decodeHistoryIdentity(manifest.identity);
+  if (identity === undefined) return undefined;
+  const bundle = closedRecord(manifest.bundle, ["digest", "bytes"]);
+  if (bundle === undefined) return undefined;
+  if (typeof bundle.digest !== "string" || !DIGEST_HEX.test(bundle.digest)) return undefined;
+  if (typeof bundle.bytes !== "number" || !Number.isSafeInteger(bundle.bytes) || bundle.bytes < 0) return undefined;
+  const refs = decodeHistoryRefs(manifest.refs);
+  if (refs === undefined) return undefined;
+  const dependencies = manifest.externalDependencies;
+  if (!Array.isArray(dependencies) || !dependencies.every(entry => typeof entry === "string")) return undefined;
+  return { format: "ensemble-backup/v1", identity, bundle: { digest: bundle.digest, bytes: bundle.bytes }, refs, externalDependencies: [...dependencies] as string[], completeness: "complete" };
+}
+
+/**
+ * Strictly decode a `history.restore` success payload (a quarantine candidate).
+ *
+ * `readOnly` must be the literal `true`: `restore` never yields a writable archive, and
+ * activation is a separate action that carries owner approval. A payload claiming
+ * otherwise is a contract disagreement, not a success this Client may show.
+ * @param value - the Host's `manage` value for `action: "restore"`.
+ * @returns the candidate, or undefined when it is not a read-only verified candidate.
+ */
+export function decodeQuarantineCandidate(value: unknown): QuarantineCandidate | undefined {
+  const candidate = closedRecord(value, ["id", "identity", "refs", "readOnly", "backupDigest"]);
+  if (candidate === undefined) return undefined;
+  if (typeof candidate.id !== "string" || !CANDIDATE_ID.test(candidate.id)) return undefined;
+  if (candidate.readOnly !== true) return undefined;
+  if (typeof candidate.backupDigest !== "string" || !DIGEST_HEX.test(candidate.backupDigest)) return undefined;
+  const identity = decodeHistoryIdentity(candidate.identity);
+  if (identity === undefined) return undefined;
+  const refs = decodeHistoryRefs(candidate.refs);
+  if (refs === undefined) return undefined;
+  return { id: candidate.id, identity, refs, readOnly: true, backupDigest: candidate.backupDigest };
+}
+
+/** A non-negative safe integer, as every byte counter and count in these payloads is. */
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+/** A non-empty string. */
+function isText(value: unknown): value is string {
+  return typeof value === "string" && value !== "";
+}
+/** An array whose every element is a non-empty string. */
+function isTextList(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every(isText);
+}
+/** The id shapes the maintenance engine mints for its short-lived staged objects. */
+const INVENTORY_ID = /^inventory_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const PLAN_ID = /^maintenance_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const REPLICA_ID = /^replica_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Decode the `export` result: a published directory summary.
+ * @param value - the Host's `manage` value for `action: "export"`.
+ * @returns the summary, or undefined when it is not a complete export.
+ */
+export function decodeExportSummary(value: unknown): ExportSummary | undefined {
+  const summary = closedRecord(value, ["revision", "files", "digest", "completeness"]);
+  if (summary === undefined) return undefined;
+  if (typeof summary.revision !== "string" || !COMMIT_HEX.test(summary.revision)) return undefined;
+  if (!isCount(summary.files) || summary.files === 0) return undefined;
+  if (typeof summary.digest !== "string" || !DIGEST_HEX.test(summary.digest)) return undefined;
+  if (summary.completeness !== "complete") return undefined;
+  return { revision: summary.revision, files: summary.files, digest: summary.digest, completeness: "complete" };
+}
+
+/**
+ * Decode the `inventory_import` result: the staged inventory.
+ *
+ * Every entry is a `{path, export_path}` pair, and `mapping_proposals`/`exceptions` are what
+ * the owner reviews before `commit_import`. A missing digest is refused because the commit
+ * approval is bound to it.
+ * @param value - the Host's `manage` value for `action: "inventory_import"`.
+ * @returns the inventory, or undefined when it is not a stageable inventory.
+ */
+export function decodeImportInventory(value: unknown): ImportInventory | undefined {
+  const inventory = closedRecord(
+    value,
+    ["id", "digest", "entries", "completeness", "exceptions", "total_bytes", "mapping_proposals"],
+    ["original_links"],
+  );
+  if (inventory === undefined) return undefined;
+  if (typeof inventory.id !== "string" || !INVENTORY_ID.test(inventory.id)) return undefined;
+  if (typeof inventory.digest !== "string" || !DIGEST_HEX.test(inventory.digest)) return undefined;
+  if (inventory.completeness !== "complete" && inventory.completeness !== "partial") return undefined;
+  if (!isTextList(inventory.exceptions) || !isTextList(inventory.mapping_proposals)) return undefined;
+  if (!isCount(inventory.total_bytes)) return undefined;
+  if (!Array.isArray(inventory.entries)) return undefined;
+  const entries: { path: string; exportPath: string }[] = [];
+  for (const entry of inventory.entries) {
+    const row = closedRecord(entry, ["path", "export_path"], ["kind", "bytes", "digest", "link", "error"]);
+    if (row === undefined || typeof row.path !== "string" || typeof row.export_path !== "string") return undefined;
+    if (!isText(row.path) || !isText(row.export_path)) return undefined;
+    entries.push({ path: row.path, exportPath: row.export_path });
+  }
+  if (inventory.original_links !== undefined && !Array.isArray(inventory.original_links)) return undefined;
+  return {
+    id: inventory.id, digest: inventory.digest, entries,
+    completeness: inventory.completeness, exceptions: [...inventory.exceptions],
+    totalBytes: inventory.total_bytes, mappingProposals: [...inventory.mapping_proposals],
+  };
+}
+
+/**
+ * Decode the `diagnose` result.
+ *
+ * Deliberately tolerant about extra keys — `capacity` and `refs` are projections that may
+ * grow — and strict about the identifying facts, because a diagnosis that does not name the
+ * archive and revision it examined is not a diagnosis of the archive the owner asked about.
+ * @param value - the Host's `manage` value for `action: "diagnose"`.
+ * @returns the diagnosis, or undefined when it does not identify an archive.
+ */
+/**
+ * Decode one grant subject, closed.
+ *
+ * The shape is exactly `ActorIdentity`: an owner's three fields or a session's two ids. No
+ * name is accepted even if a Host offered one — a revoke picker must act on what `revoke`
+ * matches, and a display name would invite the same "looks right, revokes the wrong grant"
+ * mistake this projection exists to prevent.
+ * @param value - the `subject` of one `grant_ids` row.
+ * @returns the identity; throws nothing, returns `undefined` for a malformed row.
+ */
+function decodeGrantSubject(value: unknown): ActorIdentity | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return invalidSubject();
+  const subject = value as Record<string, unknown>;
+  if (subject.kind === "owner") {
+    if (!onlyKeys(subject, ["kind", "ownerId", "hostAuthorityId"])) return invalidSubject();
+    if (!isText(subject.ownerId) || !isText(subject.hostAuthorityId)) return invalidSubject();
+    return { kind: "owner", ownerId: subject.ownerId, hostAuthorityId: subject.hostAuthorityId };
+  }
+  if (subject.kind === "session") {
+    if (!onlyKeys(subject, ["kind", "sessionId", "rootSessionId"])) return invalidSubject();
+    if (!isText(subject.sessionId) || !isText(subject.rootSessionId)) return invalidSubject();
+    return { kind: "session", sessionId: subject.sessionId, rootSessionId: subject.rootSessionId };
+  }
+  return invalidSubject();
+}
+/** A subject that is present but malformed must fail the read, not degrade to "unknown". */
+function invalidSubject(): never {
+  throw new ClientFailure({ code: "invalid_response", message: "The archive returned an invalid grant subject." });
+}
+/** Whether `value` has no keys beyond `allowed`. */
+function onlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Object.keys(value).every(key => allowed.includes(key));
+}
+
+export function decodeDiagnosis(value: unknown): Diagnosis | undefined {
+  const diagnosis = closedRecord(
+    value,
+    ["archive_id", "revision", "format", "renderer", "paused", "authorization_epoch", "bindings", "grants", "grant_ids", "objects"],
+    ["capacity", "refs"],
+  );
+  if (diagnosis === undefined) return undefined;
+  if (!isText(diagnosis.archive_id) || typeof diagnosis.revision !== "string" || !COMMIT_HEX.test(diagnosis.revision)) return undefined;
+  if (typeof diagnosis.format !== "string" && typeof diagnosis.format !== "number") return undefined;
+  if (typeof diagnosis.renderer !== "string" || typeof diagnosis.paused !== "boolean") return undefined;
+  if (!isCount(diagnosis.authorization_epoch) || !isCount(diagnosis.bindings) || !isCount(diagnosis.grants) || !isCount(diagnosis.objects)) return undefined;
+  if (!Array.isArray(diagnosis.grant_ids)) return undefined;
+  const grantIds: Diagnosis["grantIds"][number][] = [];
+  for (const entry of diagnosis.grant_ids) {
+    const row = closedRecord(entry, ["grant_id", "rights", "scope", "revoked"], ["expires_at", "subject"]);
+    if (row === undefined || !isText(row.grant_id) || !isTextList(row.rights) || !isText(row.scope) || typeof row.revoked !== "boolean") return undefined;
+    grantIds.push({
+      grantId: row.grant_id, rights: [...row.rights], scope: row.scope, revoked: row.revoked,
+      ...(row.subject === undefined ? {} : { subject: decodeGrantSubject(row.subject) }),
+    });
+  }
+  return {
+    archiveId: diagnosis.archive_id, revision: diagnosis.revision,
+    format: String(diagnosis.format), renderer: diagnosis.renderer, paused: diagnosis.paused,
+    authorizationEpoch: diagnosis.authorization_epoch, bindings: diagnosis.bindings,
+    grants: diagnosis.grants, objects: diagnosis.objects, grantIds,
+  };
+}
+
+/**
+ * Decode the `plan_maintenance` result.
+ *
+ * A plan is not an execution: `digest` is the exact approval target and `candidateId` the
+ * backup the plan was computed against, so both are required. `unconfirmedExternalCopies`
+ * must be the literal `true` — a plan that claimed certainty about copies outside this Host
+ * would be lying.
+ * @param value - the Host's `manage` value for `action: "plan_maintenance"`.
+ * @returns the plan, or undefined when it is not a usable plan.
+ */
+export function decodeMaintenancePlan(value: unknown): MaintenancePlan | undefined {
+  const plan = closedRecord(
+    value,
+    ["id", "kind", "archiveId", "revision", "backupDigest", "candidateId", "contentDigests", "reason",
+      "affectedCommits", "affectedArtifacts", "retainedArtifacts", "rebuildPolicy", "knownReplicas",
+      "knownLocalCopies", "unconfirmedExternalCopies", "digest", "plan_ref"],
+  );
+  if (plan === undefined) return undefined;
+  if (typeof plan.id !== "string" || !PLAN_ID.test(plan.id)) return undefined;
+  if (plan.kind !== "gc" && plan.kind !== "purge") return undefined;
+  if (!isText(plan.archiveId) || typeof plan.revision !== "string" || !COMMIT_HEX.test(plan.revision)) return undefined;
+  if (typeof plan.backupDigest !== "string" || !DIGEST_HEX.test(plan.backupDigest)) return undefined;
+  if (typeof plan.digest !== "string" || !DIGEST_HEX.test(plan.digest)) return undefined;
+  if (!isText(plan.candidateId)) return undefined;
+  if (!isTextList(plan.contentDigests) || !isTextList(plan.affectedArtifacts) || !isTextList(plan.retainedArtifacts) || !isTextList(plan.knownReplicas)) return undefined;
+  if (!Array.isArray(plan.affectedCommits) || !plan.affectedCommits.every(entry => typeof entry === "string" && COMMIT_HEX.test(entry))) return undefined;
+  if (typeof plan.reason !== "string" || typeof plan.rebuildPolicy !== "string") return undefined;
+  if (plan.unconfirmedExternalCopies !== true) return undefined;
+  if (!Array.isArray(plan.knownLocalCopies)) return undefined;
+  if (!record(plan.plan_ref) || plan.plan_ref.kind !== "reported") return undefined;
+  return {
+    id: plan.id, kind: plan.kind, archiveId: plan.archiveId, revision: plan.revision,
+    backupDigest: plan.backupDigest, candidateId: plan.candidateId, contentDigests: [...plan.contentDigests],
+    reason: plan.reason, affectedArtifacts: [...plan.affectedArtifacts], retainedArtifacts: [...plan.retainedArtifacts],
+    knownReplicas: [...plan.knownReplicas], unconfirmedExternalCopies: true, digest: plan.digest,
+  };
+}
+
+/**
+ * Decode the `configure_replica` result: the persisted replica record.
+ * @param value - the Host's `manage` value for `action: "configure_replica"`.
+ * @returns the record, or undefined when it is not a configured replica.
+ */
+export function decodeReplicaRecord(value: unknown): ReplicaRecord | undefined {
+  const replica = closedRecord(
+    value,
+    ["id", "archiveId", "destinationHandle", "expectedIdentity", "credentialHandle", "expectedRevision", "state"],
+    ["lastLocalRevision"],
+  );
+  if (replica === undefined) return undefined;
+  if (typeof replica.id !== "string" || !REPLICA_ID.test(replica.id)) return undefined;
+  if (!isText(replica.archiveId) || !isText(replica.expectedIdentity)) return undefined;
+  if (replica.expectedRevision !== null && (typeof replica.expectedRevision !== "string" || !COMMIT_HEX.test(replica.expectedRevision))) return undefined;
+  if (replica.state !== "configured" && replica.state !== "pushed" && replica.state !== "unknown") return undefined;
+  return {
+    id: replica.id, archiveId: replica.archiveId, expectedIdentity: replica.expectedIdentity,
+    expectedRevision: replica.expectedRevision, state: replica.state,
+  };
+}
+
+/**
+ * Decode the `push_replica` result.
+ *
+ * `state: "pushed"` is the success marker, and the revision is the one the *remote* was
+ * observed at after the push — not a local commit.
+ * @param value - the Host's `manage` value for `action: "push_replica"`.
+ * @returns the observed revision, or undefined when the push did not land.
+ */
+export function decodePushResult(value: unknown): { revision: string } | undefined {
+  const pushed = closedRecord(value, ["state", "revision"]);
+  if (pushed === undefined || pushed.state !== "pushed") return undefined;
+  if (typeof pushed.revision !== "string" || !COMMIT_HEX.test(pushed.revision)) return undefined;
+  return { revision: pushed.revision };
+}
+
+/**
+ * Decode the `fetch_replica` result: a verified read-only quarantine candidate.
+ *
+ * Deliberately a different shape from `restore`'s candidate: a fetch is identified by
+ * `candidateId` + `head` (there is no manifest-verified `id`/`backupDigest` pair), and
+ * activation of it is a separate approved action.
+ * @param value - the Host's `manage` value for `action: "fetch_replica"`.
+ * @returns the candidate references, or undefined when the fetch did not produce one.
+ */
+export function decodeFetchResult(value: unknown): { candidateId: string; head: string } | undefined {
+  const fetched = closedRecord(value, ["candidateId", "head", "readOnly"]);
+  if (fetched === undefined || fetched.readOnly !== true) return undefined;
+  if (!isText(fetched.candidateId) || typeof fetched.head !== "string" || !COMMIT_HEX.test(fetched.head)) return undefined;
+  return { candidateId: fetched.candidateId, head: fetched.head };
+}
+
+/**
+ * Read a committing action's receipt: `status: "committed"` plus an immutable revision.
+ *
+ * Deliberately tolerant about *extra* keys and strict about the one fact that matters. A
+ * receipt carries a growing set of projections (`operation_id`, `head_revision`, `sequence`,
+ * `changed`, `documents`, `result`, …); a closed shape here would turn every future addition
+ * into a false "outcome unknown" for `pause`, `grant`, `initialize` and the rest — the exact
+ * opposite of this fix. What it does require is a real revision: `committed` without one is
+ * not a commit a caller can revalidate or read against, so it is not reported as settled.
+ * @param value - the Host's decoded `manage` value.
+ * @returns the committed revision, or undefined when this is not a committed receipt.
+ */
+function decodeCommittedRevision(value: unknown): string | undefined {
+  if (!record(value) || value.status !== "committed") return undefined;
+  const revision = value.committed_revision;
+  return typeof revision === "string" && COMMIT_HEX.test(revision) ? revision : undefined;
+}
+
+/**
+ * Interpret one completed management action **by its own action name**.
+ *
+ * The design rule this replaces: every action was required to answer with a `Receipt`
+ * (`status: "committed"`), so a successful `backup` — which answers with a manifest — and a
+ * successful `restore` — which answers with a quarantine candidate — were both reported as
+ * `outcome_unknown`, stranding a real write behind a recovery banner. The fix is not to
+ * relax the check; it is to require the right evidence for the right action:
+ *
+ * - `backup` → a complete `ensemble-backup/v1` manifest;
+ * - `restore` → a verified read-only quarantine candidate;
+ * - `export` / `inventory_import` / `diagnose` / `plan_maintenance` / `configure_replica` /
+ *   `push_replica` / `fetch_replica` → the staging, diagnosis, plan, replica or candidate
+ *   payload each of those really returns;
+ * - every other action → a committed receipt naming an immutable revision.
+ *
+ * Each action accepts **only** its own success shape, decoded closed. A payload for a
+ * different action is refused: a manifest is not a receipt, a candidate is not a backup, and
+ * a previewed plan is not an execution. That matters because the alternative — accepting
+ * "whatever looks successful" — is how a Client reports a write it cannot prove. Every
+ * refusal here leaves the operation unconfirmed, so the receipt/idempotence path still
+ * applies.
+ * @param action - the action the caller submitted.
+ * @param value - the Host's decoded `manage` value.
+ * @returns the interpreted outcome, or undefined when the answer is not valid success.
+ */
+export function decodeActionResult(action: string, value: unknown): OperationOutcome | undefined {
+  // Strictly by action: an answer is only accepted as the shape that action really returns.
+  // There is no fallback from one action's payload to another's, and no "any object with an
+  // identity" escape hatch — a Host that answered with the wrong shape has not confirmed
+  // anything, so the caller reports the outcome as unknown and keeps its operation key.
+  switch (action) {
+    case "backup": {
+      const manifest = decodeBackupManifest(value);
+      return manifest === undefined ? undefined : { kind: "backup", action: "backup", manifest };
+    }
+    case "restore": {
+      const candidate = decodeQuarantineCandidate(value);
+      return candidate === undefined ? undefined : { kind: "restore", action: "restore", candidate };
+    }
+    case "export": {
+      const summary = decodeExportSummary(value);
+      return summary === undefined ? undefined : { kind: "export", action: "export", summary };
+    }
+    case "inventory_import": {
+      const inventory = decodeImportInventory(value);
+      return inventory === undefined ? undefined : { kind: "inventory", action: "inventory_import", inventory };
+    }
+    case "diagnose": {
+      const diagnosis = decodeDiagnosis(value);
+      return diagnosis === undefined ? undefined : { kind: "diagnosis", action: "diagnose", diagnosis };
+    }
+    case "plan_maintenance": {
+      const plan = decodeMaintenancePlan(value);
+      return plan === undefined ? undefined : { kind: "plan", action: "plan_maintenance", plan };
+    }
+    case "configure_replica": {
+      const replica = decodeReplicaRecord(value);
+      return replica === undefined ? undefined : { kind: "replica", action: "configure_replica", replica };
+    }
+    case "push_replica": {
+      const pushed = decodePushResult(value);
+      return pushed === undefined ? undefined : { kind: "push", action: "push_replica", pushedRevision: pushed.revision };
+    }
+    case "fetch_replica": {
+      const fetched = decodeFetchResult(value);
+      return fetched === undefined ? undefined : { kind: "fetch", action: "fetch_replica", candidateId: fetched.candidateId, head: fetched.head };
+    }
+    default: {
+      // Every remaining owner action commits a revision and answers with a receipt.
+      const revision = decodeCommittedRevision(value);
+      return revision === undefined ? undefined : { kind: "committed", action, revision };
+    }
+  }
+}
+
 /** One lifetime owns snapshots, authorization, navigation, pagination and pending writes.
  * Transport cancellation is deliberately not called rollback: uncertain writes keep a receipt id.
  */
@@ -119,6 +753,19 @@ export class WorkspaceController {
    * be shown until the Host is asked again.
    */
   private pendingWrite?: { readonly operationId: string; readonly projectId: string; committedRevision?: string; readonly authorityChanged?: boolean };
+  /**
+   * The submit that currently owns the `submitting` flag.
+   *
+   * `submitting` is a single global boolean, but a submit belongs to one project. When the
+   * operator switches projects mid-flight, the old answer is discarded as superseded (it must
+   * not write the new project's result/outcome/epoch) — and the old request must then no
+   * longer be able to *release* the flag either, because by then a new submit may own it.
+   * Recording the owner makes the release conditional: only the operation that still holds
+   * the flag may clear it. Without this, an old response completing after a project switch
+   * left `submitting` true forever (`canManage` false for every action until a reload), and
+   * an unconditional reset in `finally` would instead let a stale answer unlock a newer one.
+   */
+  private activeSubmit?: { readonly operationId: string; readonly projectId: string };
   constructor(private readonly remote: ArchiveRemote, private readonly operationId: () => string = () => crypto.randomUUID()) {}
   readonly getSnapshot = (): Snapshot => this.state;
   readonly subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
@@ -131,8 +778,9 @@ export class WorkspaceController {
     // Every caller of `clear` is a foreign supersession (disconnect, denial, another
     // project, unload), so an in-flight write can no longer be reported against it.
     this.pendingWrite = undefined;
+    this.activeSubmit = undefined;
     this.stopWatch();
-    this.publish({ status, projects: [], owner: undefined, location: undefined, approval: undefined, environment: undefined, environmentPreview: undefined, environmentPending: undefined, environmentResult: undefined, environmentBusy: false, selected: undefined, page: undefined, preview: undefined, result: undefined, query: undefined,
+    this.publish({ status, projects: [], owner: undefined, location: undefined, approval: undefined, environment: undefined, environmentPreview: undefined, environmentPending: undefined, environmentResult: undefined, environmentBusy: false, selected: undefined, page: undefined, preview: undefined, result: undefined, outcome: undefined, query: undefined,
       loading: false, watching: false, submitting: false, newer_revision: undefined, grants: undefined, candidates: undefined, error });
   }
   async connection(connected: boolean): Promise<void> {
@@ -171,7 +819,7 @@ export class WorkspaceController {
         // An epoch change caused by this controller's own committed write is not a
         // revocation: the confirmation of that write is still true, so it survives the
         // revalidation. A foreign epoch change still clears it.
-        this.publish({ page: undefined, query: undefined, preview: undefined, ...(options.ownWrite === true ? {} : { result: undefined }), loading: false, newer_revision: undefined });
+        this.publish({ page: undefined, query: undefined, preview: undefined, ...(options.ownWrite === true ? {} : { result: undefined, outcome: undefined }), loading: false, newer_revision: undefined });
       }
       this.publish({ owner, projects, selected, status: "ready",
         ...(selected && prior && selected.read_revision !== prior.read_revision ? { newer_revision: selected.read_revision } : {}) });
@@ -202,7 +850,15 @@ export class WorkspaceController {
     // must not be reported against a different project.
     if (this.pendingWrite !== undefined && this.pendingWrite.projectId !== selected.project_id) this.pendingWrite = undefined;
     this.stopWatch();
-    this.publish({ selected, approval: undefined, page: undefined, query: undefined, preview: undefined, result: undefined, error: undefined, loading: false, newer_revision: undefined });
+    // A submit that belonged to the project we are leaving no longer owns the busy flag.
+    // Releasing it here is a *local* UI decision, not a claim about the server: the write may
+    // well have landed, so `uncertain_operation` (and its project) is deliberately left in
+    // place and `receipt()` can still settle it. What we must not do is wait for that old
+    // answer to come back, because it is already superseded and would never release anything.
+    const abandonedSubmit = this.activeSubmit !== undefined && this.activeSubmit.projectId !== selected.project_id;
+    if (abandonedSubmit) this.activeSubmit = undefined;
+    this.publish({ selected, approval: undefined, page: undefined, query: undefined, preview: undefined, result: undefined, outcome: undefined, error: undefined, loading: false, newer_revision: undefined,
+      ...(abandonedSubmit ? { submitting: false } : {}) });
     this.startWatch(selected);
   }
   private stopWatch(): void { ++this.watchGeneration; this.watchHandle?.dispose(); this.watchHandle = undefined; this.publish({ watching: false }); }
@@ -236,7 +892,7 @@ export class WorkspaceController {
   navigate(view: View): void {
     if (view === this.state.view) return;
     ++this.request;
-    this.publish({ view, query: undefined, page: undefined, preview: undefined, result: undefined, loading: false, error: undefined });
+    this.publish({ view, query: undefined, page: undefined, preview: undefined, result: undefined, outcome: undefined, loading: false, error: undefined });
   }
   async read(query: Query, next = false): Promise<void> {
     const project = this.state.selected;
@@ -305,7 +961,7 @@ export class WorkspaceController {
     this.stopWatch();
     this.publish({ status: "denied", projects: [], owner: undefined, selected: undefined, page: undefined, query: undefined, preview: undefined,
       loading: false, watching: false, newer_revision: undefined, grants: undefined, candidates: undefined,
-      ...(attributed ? {} : { result: undefined }),
+      ...(attributed ? {} : { result: undefined, outcome: undefined }),
       error: { code: "authorization_changed", message: "Archive access changed. Refresh projects to revalidate access." } });
     // Keep the registration and record that current authority still has to be
     // re-established. This is not conditional on the notification arriving *before* the
@@ -316,8 +972,27 @@ export class WorkspaceController {
   }
   canManage(action: string): boolean {
     const state = this.state;
-    return state.connected && state.status === "ready" && !state.submitting && !state.uncertain_operation
+    return state.connected && state.status === "ready" && !state.submitting && !this.blockedByUncertainty()
       && (action === "initialize" ? state.owner?.capabilities.includes(action) === true : state.watching && !!state.selected && state.selected.capabilities.includes(action));
+  }
+  /**
+   * Whether an unresolved operation blocks writes for the **current selection**.
+   *
+   * The receipt key is global on purpose: an unconfirmed write must stay settleable after the
+   * operator navigates away, which is why `uncertain_operation`/`uncertain_project` survive a
+   * project switch. Its *blocking* effect, though, is per project. An unconfirmed write on
+   * project A says nothing about project B, and treating it as global left the operator unable
+   * to work on B at all — the second half of the stuck-UI bug. A key with no project scope
+   * (such as `initialize`) still blocks everything, because it is not attributable to one
+   * project and a second initialization must not be started on a guess.
+   * @returns true when the current selection carries the unresolved operation.
+   */
+  private blockedByUncertainty(): boolean {
+    const state = this.state;
+    if (state.uncertain_operation === undefined) return false;
+    const scope = state.uncertain_project;
+    if (scope === undefined || scope === "") return true;
+    return scope === state.selected?.project_id;
   }
   /**
    * Choose an owner location.
@@ -397,7 +1072,7 @@ export class WorkspaceController {
     const selected = this.state.selected;
     const initializing = action === "initialize";
     const request: Fields = { ...(!initializing ? { project_id: selected!.project_id } : {}), action, payload: json(payload), expected_revision: initializing ? "absent" : selected!.read_revision, operation_id: this.operationId() };
-    this.publish({ preview: { request, project_id: initializing ? "" : selected!.project_id, authorization_epoch: initializing ? 0 : selected!.authorization_epoch, revision: initializing ? "absent" : selected!.read_revision }, error: undefined, result: undefined });
+    this.publish({ preview: { request, project_id: initializing ? "" : selected!.project_id, authorization_epoch: initializing ? 0 : selected!.authorization_epoch, revision: initializing ? "absent" : selected!.read_revision }, error: undefined, result: undefined, outcome: undefined });
   }
   cancelPreview(): void { this.publish({ preview: undefined }); }
   async submit(): Promise<void> {
@@ -409,6 +1084,9 @@ export class WorkspaceController {
     }
     const generation = this.lifetime;
     const operation = String(preview.request.operation_id);
+    // Claim the flag *before* publishing, so any answer that resolves while this call is in
+    // flight is compared against the submit that actually owns it.
+    this.activeSubmit = { operationId: operation, projectId: preview.project_id };
     this.publish({ submitting: true, uncertain_operation: operation, uncertain_project: preview.project_id, error: undefined });
     // Register the write *before* awaiting it, so an epoch notification that lands while
     // the call is pending is attributable to this operation and not to a foreign
@@ -424,16 +1102,26 @@ export class WorkspaceController {
       const superseded = this.disposed
         || (generation !== this.lifetime && !this.ownsPending(operation, preview.project_id));
       if (superseded) return;
-      if (result.status !== "committed") throw new ClientFailure({ code: "outcome_unknown", message: "The archive did not confirm the commit. Read the operation receipt." });
-      const committedRevision = typeof result.committed_revision === "string" ? result.committed_revision : undefined;
+      // Success is action-specific. A committing action must answer with a receipt naming
+      // an immutable revision; `backup` must answer with a complete manifest and `restore`
+      // with a verified read-only candidate. Anything else — a refusal-shaped value, a
+      // truncated manifest, a bare `{status: "committed"}`, a writable "candidate" — is not
+      // evidence of success, so it stays unconfirmed and the operation key is held for the
+      // receipt path exactly as before. Nothing is fabricated here: the history outcomes
+      // carry no revision because those operations commit none.
+      const outcome = decodeActionResult(String(preview.request.action), result);
+      if (outcome === undefined) throw new ClientFailure({ code: "outcome_unknown", message: "The archive did not confirm the operation. Read the operation receipt." });
+      const committedRevision = outcome.kind === "committed" ? outcome.revision : undefined;
       // The commit is a fact, so it is recorded and shown. Keep every other field of the
       // registration too: an earlier notification may already have marked that authority
       // moved, and rebuilding this object from scratch would silently forget that.
       if (this.pendingWrite?.operationId === operation) {
         this.pendingWrite = { ...this.pendingWrite, ...(committedRevision === undefined ? {} : { committedRevision }) };
       }
-      this.publish({ submitting: false, uncertain_operation: undefined, preview: undefined, page: undefined, result: json(result) as Fields });
-      await this.refreshProjects({ ownWrite: true });
+      this.publish({ submitting: false, uncertain_operation: undefined, preview: undefined, page: undefined, result: json(result) as Fields, outcome });
+      // Only a commit changes the authorization epoch, so only a commit may excuse the
+      // result from being cleared by its own epoch notification.
+      await this.refreshProjects({ ownWrite: outcome.kind === "committed" });
       // Read the registration *after* that await, never before it: the notification proving
       // authority moved may have arrived during the refresh, and that is exactly the arrival
       // order that was missed. Ownership is re-checked here too, so a supersession (another
@@ -451,6 +1139,14 @@ export class WorkspaceController {
     } finally {
       // Scoped to this write only: a later epoch change is foreign again.
       if (this.pendingWrite?.operationId === operation) this.pendingWrite = undefined;
+      // Release the busy flag only while this operation still owns it. An answer that arrives
+      // after the operator moved on (project switch, disconnect, disposal) must not clear a
+      // flag a *newer* submit now holds — that would re-enable the form while a write is still
+      // in flight, and the newer submit's own release would then be a no-op.
+      if (this.activeSubmit?.operationId === operation) {
+        this.activeSubmit = undefined;
+        this.publish({ submitting: false });
+      }
     }
   }
   /** Whether the given write is still the one this controller has in flight. */
@@ -547,7 +1243,10 @@ export class WorkspaceController {
         page, recovery: "settled",
         ...(committed === undefined
           ? { recoveryError: { code: "outcome_unknown", message: "The Host has no committed receipt for this operation yet. The key is kept; nothing was re-sent." } }
-          : { uncertain_operation: undefined, uncertain_project: undefined, preview: undefined, result: committed, recoveryError: undefined }) });
+          : { uncertain_operation: undefined, uncertain_project: undefined, preview: undefined, result: committed, recoveryError: undefined,
+            // The receipt is the commit fact under current authority. It names the revision but
+            // not the action, so the action stays absent rather than being guessed from the key.
+            outcome: { kind: "committed", ...(typeof committed.action === "string" ? { action: committed.action } : {}), revision: String(committed.committed_revision) } }) });
       if (committed !== undefined && !this.watchHandle) this.startWatch(selected);
     } catch (error) {
       if (generation !== this.lifetime || this.disposed) return;
@@ -623,5 +1322,5 @@ export class WorkspaceController {
    * @param value - the current choices, or undefined when no registry is available.
    */
   setWorkspaces(value: Snapshot["workspaces"]): void { this.publish({ workspaces: value }); }
-  dispose(): void { ++this.environmentGeneration; this.pendingWrite = undefined; this.stopWatch(); ++this.lifetime; ++this.request; ++this.catalogRequest; this.state = initial(); this.disposed = true; this.listeners.clear(); }
+  dispose(): void { ++this.environmentGeneration; this.pendingWrite = undefined; this.activeSubmit = undefined; this.stopWatch(); ++this.lifetime; ++this.request; ++this.catalogRequest; this.state = initial(); this.disposed = true; this.listeners.clear(); }
 }

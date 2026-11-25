@@ -204,7 +204,7 @@ export function createArchiveMaintenance(options: MaintenanceOptions) {
                         // Session-read preconditions of purge) unreachable from the owner
                         // entry. Ids, rights and scopes are owner-visible management facts;
                         // no credential or secret is ever included.
-                        grant_ids: lease.snapshot.policy.grants.map(grant => ({ grant_id: grant.id, rights: grant.rights, scope: grant.scope.kind, revoked: grant.revoked, ...(grant.expires_at === undefined ? {} : { expires_at: grant.expires_at }) })),
+                        grant_ids: lease.snapshot.policy.grants.map(grant => ({ grant_id: grant.id, rights: grant.rights, scope: grant.scope.kind, revoked: grant.revoked, ...(grant.expires_at === undefined ? {} : { expires_at: grant.expires_at }), subject: { ...grant.subject } })),
                         objects: lease.snapshot.objects.length, capacity: await lease.kernel.objectStats(lease.root, lease.signal), refs: await lease.kernel.refs(lease.root, lease.signal) } }; });
             default: return options.registry.admin(actor, request, signal);
         }

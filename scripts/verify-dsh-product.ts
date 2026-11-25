@@ -66,6 +66,10 @@ export interface Invocation {
   readonly phases: readonly string[];
   readonly serve: boolean;
   readonly timeoutMs: number;
+  /** The world the source filesystem lives in (logical label, not a physical host). */
+  readonly sourceWorld: string;
+  /** The world the archive itself lives in. Equal to `sourceWorld` unless configured. */
+  readonly archiveWorld: string;
 }
 
 /** The gate's accumulated evidence. A journey may add keys; the driver persists it. */
@@ -106,8 +110,46 @@ export interface BoundedResult {
  */
 export const SOURCE_WORLD = "acceptance-host-world";
 
-/** The archive's own world. Deliberately different from the source world. */
+/**
+ * The archive's own world.
+ *
+ * The default is the same label as the source world because that is what the
+ * shipped acceptance profile declares, and every published gate result was
+ * produced with it. Both labels can be overridden by the environment, which is the
+ * only way to exercise a deployment where the two worlds genuinely differ:
+ *
+ * - `ENSEMBLE_PRODUCT_SOURCE_WORLD` → the world the source filesystem lives in;
+ * - `ENSEMBLE_PRODUCT_ARCHIVE_WORLD` → the world the archive itself lives in.
+ *
+ * Only an unset variable falls back to the default: an explicitly empty value is a
+ * misconfiguration, not a request for the default, so it is refused below instead
+ * of silently becoming "acceptance-host-world". Both values are *logical execution
+ * world labels* — a distinct pair says the deployment declares two worlds, not that
+ * they are physically separate hosts.
+ */
 export const ARCHIVE_WORLD = "acceptance-host-world";
+
+/** Environment variable that may override the source world label. */
+export const SOURCE_WORLD_ENV = "ENSEMBLE_PRODUCT_SOURCE_WORLD";
+
+/** Environment variable that may override the archive world label. */
+export const ARCHIVE_WORLD_ENV = "ENSEMBLE_PRODUCT_ARCHIVE_WORLD";
+
+/**
+ * Resolve one world label from the environment.
+ *
+ * @param env - the process environment.
+ * @param name - the variable that may carry the label.
+ * @param fallback - the value used when the variable is absent.
+ * @returns the label to use.
+ * @throws when the variable is present but blank, so a typo cannot pass as a default.
+ */
+export function resolveWorld(env: ChildEnvironment, name: string, fallback: string): string {
+  const raw = env[name];
+  if (raw === undefined) return fallback;
+  if (raw.trim() === "") throw new Error(`${name} is set but empty; leave it unset for the default ${JSON.stringify(fallback)} or give a non-empty world label`);
+  return raw;
+}
 
 /** The trusted authority id the Host runs as. */
 export const AUTHORITY_ID = "acceptance-host";
@@ -206,6 +248,9 @@ export function parseInvocation(argv: readonly string[], env: ChildEnvironment):
   }
   const list = phases.split(",").map((phase) => phase.trim()).filter(Boolean);
   if (list.length === 0) throw new Error("--phases wants at least one phase name");
+  // Resolved here, not at use time, so a bad value fails before anything is installed.
+  const sourceWorld = resolveWorld(env, SOURCE_WORLD_ENV, SOURCE_WORLD);
+  const archiveWorld = resolveWorld(env, ARCHIVE_WORLD_ENV, ARCHIVE_WORLD);
   return {
     runtime: resolve(positional[0] ?? ".scratch/rc5-cycle/rc5"),
     tarball: resolve(positional[1] ?? "build/pack/dsh/dsh-ensemble-1.0.0.tgz"),
@@ -213,6 +258,8 @@ export function parseInvocation(argv: readonly string[], env: ChildEnvironment):
     phases: list,
     serve,
     timeoutMs,
+    sourceWorld,
+    archiveWorld,
   };
 }
 
@@ -326,8 +373,8 @@ export async function runGate(invocation: Invocation, env: ChildEnvironment): Pr
     ENSEMBLE_PRODUCT_ROOT: root,
     DSH_ENSEMBLE_ARCHIVE_ROOT: join(root, "archive"),
     DSH_ENSEMBLE_AUTHORITY_ID: AUTHORITY_ID,
-    DSH_ENSEMBLE_ARCHIVE_WORLD: ARCHIVE_WORLD,
-    DSH_ENSEMBLE_SOURCE_WORLD: SOURCE_WORLD,
+    DSH_ENSEMBLE_ARCHIVE_WORLD: invocation.archiveWorld,
+    DSH_ENSEMBLE_SOURCE_WORLD: invocation.sourceWorld,
     ...(invocation.sha256 === undefined ? {} : { ENSEMBLE_PRODUCT_SHA256: invocation.sha256 }),
     ENSEMBLE_PRODUCT_PHASES: invocation.phases.filter((phase) => phase !== "launch").join(","),
   };
@@ -497,7 +544,7 @@ esac
     }
     return await serveHost(runtime, childEnv, root, invocation.timeoutMs, (child) => {
       serving = child;
-    }, artifact, invocation.phases);
+    }, artifact, invocation.phases, invocation.sourceWorld, invocation.archiveWorld);
   } finally {
     await stop(networkServer);
     await stop(serving);
@@ -597,7 +644,7 @@ function urlLine(child: import("node:child_process").ChildProcess, log: () => st
  * @param {(child: import("node:child_process").ChildProcess) => void} register - lets the caller stop it.
  * @returns {Promise<number>} 0 after SIGTERM/SIGINT.
  */
-async function serveHost(runtime: string, env: ChildEnvironment, root: string, timeoutMs: number, register: (child: import("node:child_process").ChildProcess) => void, artifact: ArtifactCheck, requestedPhases: readonly string[]): Promise<number> {
+async function serveHost(runtime: string, env: ChildEnvironment, root: string, timeoutMs: number, register: (child: import("node:child_process").ChildProcess) => void, artifact: ArtifactCheck, requestedPhases: readonly string[], sourceWorld: string, archiveWorld: string): Promise<number> {
   const child = spawn(nodeBin(env), [launcher(runtime), "--profile", "web", "--port", "0", "--no-open"], { env, stdio: ["ignore", "pipe", "pipe"] });
   register(child);
   let log = "";
@@ -693,8 +740,8 @@ async function serveHost(runtime: string, env: ChildEnvironment, root: string, t
       // The world this Host actually serves, so a probe can fill an execution-world
       // field from the handoff instead of guessing at it. These are the same values
       // the child environment above was given — one constant, one source of truth.
-      sourceWorld: SOURCE_WORLD,
-      archiveWorld: ARCHIVE_WORLD,
+      sourceWorld,
+      archiveWorld,
       authorityId: AUTHORITY_ID,
     };
     writeFileSync(join(root, "connection.json"), JSON.stringify(connection, null, 2), { mode: 0o600 });

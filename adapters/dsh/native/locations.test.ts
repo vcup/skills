@@ -100,3 +100,67 @@ describe("execution world liveness", () => {
     },
   );
 });
+
+describe("replica location world canonicalization", () => {
+  const owner = { kind: "owner", ownerId: "o", hostAuthorityId: "h", channel: "authenticated-remote" } as const;
+  const signal = new AbortController().signal;
+  const declared = (key: string) => (key === "declared" ? { identity: "remote", url: "https://git.example/repo.git" } : undefined);
+  // The runtime-computed import keeps `locations.ts` out of the dependency-free
+  // plain program: that module imports `@deepseek-ai/dsh-fs`, whose types exist
+  // only in the Host program (`tsconfig.host.json`). A literal `import("./locations.ts")`
+  // would make `tsc -p adapters/dsh/tsconfig.json` statically resolve it and fail
+  // with TS2307, which is exactly the two-program boundary this repo enforces.
+  const nativeDir = resolve(import.meta.dir);
+
+  // Replica authorizes without touching the filesystem; a structural stub keeps
+  // this test dependency-free. It never reaches a filesystem operation, and any
+  // such reach would be a test bug, not a Host-path leak.
+  const never = (): never => { throw new Error("replica authorizer must not resolve the filesystem"); };
+  const stubFs = { resolve: never, processPath: never, stat: never, contains: never, lstat: never, listDir: never, readBytes: never };
+
+  const hostWorld = { identity: "host-b", fs: stubFs, hostLocal: true, source: false, current: () => true };
+  const sourceWorld = { identity: "source-a", fs: stubFs, hostLocal: false, current: () => true };
+
+  test("replica ignores the caller world and records the sole registered Host world", async () => {
+    const { locationAuthorizer } = await import(join(nativeDir, "locations.ts"));
+    const authorize = locationAuthorizer([hostWorld, sourceWorld] as never, declared);
+    for (const world of ["host-b", "source-a", "totally-unregistered-world", ""]) {
+      const result = await authorize(owner as never, { kind: "replica", world, destinationKey: "declared" } as never, signal);
+      expect(result.ok).toBe(true);
+      if (result.ok) {
+        expect(result.value.world).toBe("host-b");
+        expect(result.value.deploymentKey).toBe("declared");
+        expect(result.value.path).toBeUndefined();
+      }
+    }
+  });
+
+  test("a replica with no uniquely-registered Host world is refused, never invented", async () => {
+    const { locationAuthorizer } = await import(join(nativeDir, "locations.ts"));
+    const none = locationAuthorizer([sourceWorld] as never, declared);
+    const absent = await none(owner as never, { kind: "replica", world: "source-a", destinationKey: "declared" } as never, signal);
+    expect(absent.ok).toBe(false);
+    if (!absent.ok) expect(absent.error.code).toBe("not_authorized");
+
+    const ambiguous = locationAuthorizer([hostWorld, { ...hostWorld, identity: "host-c" }] as never, declared);
+    const two = await ambiguous(owner as never, { kind: "replica", world: "host-b", destinationKey: "declared" } as never, signal);
+    expect(two.ok).toBe(false);
+    if (!two.ok) expect(two.error.code).toBe("not_authorized");
+  });
+
+  test("an undeclared replica destination is refused before any capability", async () => {
+    const { locationAuthorizer } = await import(join(nativeDir, "locations.ts"));
+    const authorize = locationAuthorizer([hostWorld, sourceWorld] as never, declared);
+    const result = await authorize(owner as never, { kind: "replica", world: "host-b", destinationKey: "undeclared" } as never, signal);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe("not_authorized");
+  });
+
+  test("a non-owner never reaches the replica branch", async () => {
+    const { locationAuthorizer } = await import(join(nativeDir, "locations.ts"));
+    const authorize = locationAuthorizer([hostWorld, sourceWorld] as never, declared);
+    const result = await authorize({ kind: "session", sessionId: "s", rootSessionId: "s", workspaceRef: "w", callId: "c" }, { kind: "replica", world: "host-b", destinationKey: "declared" } as never, signal);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error.code).toBe("not_authorized");
+  });
+});

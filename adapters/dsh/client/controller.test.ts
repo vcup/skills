@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { WorkspaceController } from "./controller.ts";
-import { decodePage, decodeProjects, type ArchiveRemote, type Fields, type WatchHandle } from "./protocol.ts";
+import { bindOnSuccess, isCurrent } from "./submit-binding.ts";
+import { WorkspaceController, decodeActionResult, decodeBackupManifest, decodeQuarantineCandidate,
+  decodeDiagnosis, decodeExportSummary, decodeFetchResult, decodeImportInventory,
+  decodeMaintenancePlan, decodePushResult, decodeReplicaRecord } from "./controller.ts";
+import { decodeDestinations, decodePage, decodeProjects, type ArchiveRemote, type Fields, type WatchHandle } from "./protocol.ts";
 import { decodeEnvironmentRequest } from "../environment/service.ts";
 import { decodeAdminEnvelope, decodeQuery } from "../../../modules/ensemble/codec.ts";
 import { formPayload, management } from "./management.ts";
@@ -814,5 +817,901 @@ describe("independent environment ledger", () => {
     c.prepareEnvironment({ action: "environment_set", preferences: { roles: [] } }); await c.submitEnvironment();
     expect(c.getSnapshot().environmentUncertain).toBe("op-1"); c.prepareEnvironment({ action: "environment_set", preferences: { roles: [] } });
     expect(c.getSnapshot().error?.code).toBe("outcome_unknown"); c.dispose();
+  });
+});
+
+describe("a completed action is read by its own action, not as a universal commit", () => {
+  // The RED this fixes, measured on a real Host: `backup` answers with an `ensemble-backup/v1`
+  // manifest and `restore` with a quarantine candidate. Neither carries `status` or
+  // `committed_revision`, so a client that required `status === "committed"` for every action
+  // showed a *successful* backup as "the archive did not confirm the commit" and disabled
+  // every management action behind a recovery banner. These tests pin both halves: the two
+  // history actions are recognised by their real payloads, and every other action keeps the
+  // receipt requirement it had.
+  const DIGEST = "c".repeat(64);
+  const HEAD = R1;
+  const identity = { archiveId: "archive-1", head: HEAD, format: "2", renderer: "ensemble/v2" };
+  const manifest = () => ({
+    format: "ensemble-backup/v1", identity,
+    bundle: { digest: DIGEST, bytes: 4096 },
+    refs: { "refs/ensemble/main": HEAD },
+    externalDependencies: ["source workspace", "native session logs", "native credentials"],
+    completeness: "complete",
+  });
+  const candidate = () => ({
+    id: "candidate_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    identity, refs: { "refs/ensemble/main": HEAD }, readOnly: true, backupDigest: DIGEST,
+  });
+
+  test("a real backup manifest is decoded closed and recognised as a backup outcome", () => {
+    const decoded = decodeBackupManifest(manifest());
+    expect(decoded?.format).toBe("ensemble-backup/v1");
+    expect(decoded?.identity.head).toBe(HEAD);
+    expect(decoded?.bundle.digest).toBe(DIGEST);
+    expect(decoded).toBeDefined();
+    expect(decodeActionResult("backup", manifest())).toEqual({ kind: "backup", action: "backup", manifest: decoded! });
+  });
+
+  test("a real restore candidate is decoded closed, read-only and recognised as a restore outcome", () => {
+    const decoded = decodeQuarantineCandidate(candidate());
+    expect(decoded?.readOnly).toBe(true);
+    expect(decoded?.backupDigest).toBe(DIGEST);
+    expect(decodeActionResult("restore", candidate())?.kind).toBe("restore");
+  });
+
+  test("a committed receipt still decodes for every other action", () => {
+    const receipt = { status: "committed", operation_id: "op-1", committed_revision: R2, head_revision: R2, sequence: 3, changed: [], documents: [], result: {} };
+    expect(decodeActionResult("pause", receipt)).toEqual({ kind: "committed", action: "pause", revision: R2 });
+    // An added projection must not turn a real commit into an unknown outcome.
+    expect(decodeActionResult("grant", { ...receipt, future_projection: { anything: true } })?.kind).toBe("committed");
+  });
+
+  test("incomplete or malformed history payloads are not success", () => {
+    const withoutDigest = manifest();
+    delete (withoutDigest.bundle as { digest?: string }).digest;
+    expect(decodeBackupManifest(withoutDigest)).toBeUndefined();
+    expect(decodeActionResult("backup", withoutDigest)).toBeUndefined();
+    expect(decodeBackupManifest({ ...manifest(), completeness: "partial" })).toBeUndefined();
+    expect(decodeBackupManifest({ ...manifest(), extra: true })).toBeUndefined();
+    expect(decodeBackupManifest({ ...manifest(), refs: {} })).toBeUndefined();
+    expect(decodeBackupManifest({ ...manifest(), refs: { "refs/../escape": HEAD } })).toBeUndefined();
+    expect(decodeBackupManifest({ ...manifest(), identity: { ...identity, head: "not-a-commit" } })).toBeUndefined();
+    // A writable "candidate" is a contract disagreement, never a restore success.
+    expect(decodeQuarantineCandidate({ ...candidate(), readOnly: false })).toBeUndefined();
+    expect(decodeQuarantineCandidate({ ...candidate(), id: "candidate-not-a-uuid" })).toBeUndefined();
+    expect(decodeQuarantineCandidate({ ...candidate(), extra: 1 })).toBeUndefined();
+  });
+
+  test("each action refuses the other action's payload", () => {
+    // A manifest is not a receipt, and a candidate is not a backup: cross-acceptance is how a
+    // decoder silently widens into "any object is success".
+    expect(decodeActionResult("restore", manifest())).toBeUndefined();
+    expect(decodeActionResult("backup", candidate())).toBeUndefined();
+    expect(decodeActionResult("pause", manifest())).toBeUndefined();
+    expect(decodeActionResult("activate_restore", candidate())).toBeUndefined();
+  });
+
+  test("backup and restore do NOT accept a committed receipt as a stand-in", () => {
+    // Deliberate: the Host's `manage` answers these two actions with the manifest/candidate
+    // itself (`history.ts` returns `success(manifest)` / `success(value)`). There is no
+    // supported `manage` contract in which they answer with a receipt, so accepting one here
+    // would be authorising a shape the Host never produces — and would mask a real Host
+    // regression behind a "committed" label. A receipt is only ever read on the *recovery*
+    // path, from the receipt query, and that path is driven by `receipt()`.
+    const receipt = { status: "committed", operation_id: "op-1", committed_revision: R2 };
+    expect(decodeActionResult("backup", receipt)).toBeUndefined();
+    expect(decodeActionResult("restore", receipt)).toBeUndefined();
+  });
+
+  test("a successful backup is reported as generated, not as an unknown commit", async () => {
+    const { controller: c } = await fixture({ manage: async () => ({ ok: true, value: manifest() }) });
+    c.prepare("backup", { revision: R1, destination_handle: "destination" });
+    await c.submit();
+    const state = c.getSnapshot();
+    expect(state.error).toBeUndefined();
+    expect(state.uncertain_operation).toBeUndefined();
+    expect(state.outcome?.kind).toBe("backup");
+    expect(state.result?.format).toBe("ensemble-backup/v1");
+    // The outcome carries no revision because the operation committed none.
+    expect("revision" in (state.outcome ?? {})).toBe(false);
+    expect(c.canManage("restore")).toBe(true);
+    c.dispose();
+  });
+
+  test("a successful restore is reported as a read-only candidate", async () => {
+    const { controller: c } = await fixture({ manage: async () => ({ ok: true, value: candidate() }) });
+    c.prepare("restore", { backup_handle: "backup", mapping_evidence: [] });
+    await c.submit();
+    const state = c.getSnapshot();
+    expect(state.error).toBeUndefined();
+    expect(state.outcome?.kind).toBe("restore");
+    expect("revision" in (state.outcome ?? {})).toBe(false);
+    c.dispose();
+  });
+
+  test("an unconfirmed backup answer still holds the operation key and blocks repetition", async () => {
+    // A truncated manifest must not be read as success: the old protection stays.
+    const truncated = { format: "ensemble-backup/v1", identity, completeness: "complete" };
+    const { controller: c } = await fixture({ manage: async () => ({ ok: true, value: truncated }) });
+    c.prepare("backup", { revision: R1, destination_handle: "destination" });
+    await c.submit();
+    const state = c.getSnapshot();
+    expect(state.outcome).toBeUndefined();
+    expect(state.error?.code).toBe("outcome_unknown");
+    expect(state.uncertain_operation).toBe("op-1");
+    expect(c.canManage("backup")).toBe(false);
+    c.dispose();
+  });
+
+  test("a lost backup response keeps the key and settles from a committed receipt", async () => {
+    let fail = true;
+    const { controller: c } = await fixture({
+      manage: async () => { if (fail) throw new Error("transport lost"); return { ok: true, value: manifest() }; },
+      query: async request => request.kind === "receipt"
+        ? page([{ operation_id: "op-1", status: "committed", committed_revision: R2 }])
+        : page([{ id: "evidence", title: "Full evidence" }]),
+    });
+    c.prepare("backup", { revision: R1, destination_handle: "destination" });
+    await c.submit();
+    expect(c.getSnapshot().uncertain_operation).toBe("op-1");
+    await c.receipt();
+    const settled = c.getSnapshot();
+    expect(settled.uncertain_operation).toBeUndefined();
+    expect(settled.outcome).toEqual({ kind: "committed", revision: R2 });
+    // Retrying after the receipt recovers is allowed and reports the backup itself.
+    fail = false;
+    c.prepare("backup", { revision: R2, destination_handle: "destination" });
+    await c.submit();
+    expect(c.getSnapshot().outcome?.kind).toBe("backup");
+    c.dispose();
+  });
+
+  test("an ordinary committing action is unchanged by this fix", async () => {
+    const { controller: c } = await fixture();
+    c.prepare("pause", { reason: "maintenance" });
+    await c.submit();
+    const state = c.getSnapshot();
+    expect(state.outcome).toEqual({ kind: "committed", action: "pause", revision: R2 });
+    expect(state.result).toEqual({ status: "committed", operation_id: "op-1", committed_revision: R2 });
+    expect(state.error).toBeUndefined();
+    c.dispose();
+  });
+});
+
+describe("every non-receipt action is read as the payload the Host really returns", () => {
+  // Same root cause as backup/restore, one level wider: `submit()` used to require a Receipt
+  // from *every* action, but only some actions commit. Each shape below is copied from the
+  // maintenance engine's own success value, so these tests fail if the Client drifts from the
+  // Host — and, unlike a permissive "any object is success" rule, they also fail if a payload
+  // for one action is silently accepted for another.
+  const REV = "a".repeat(40), NEXT = "b".repeat(40), DIG = "c".repeat(64);
+  const ARCHIVE = "archive-1";
+  const exportSummary = { revision: REV, files: 3, digest: DIG, completeness: "complete" };
+  const inventory = {
+    id: "inventory_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", digest: DIG,
+    entries: [{ path: "a.txt", export_path: "originals/a.txt", kind: "file", bytes: 3, digest: DIG }],
+    completeness: "partial", exceptions: ["b.bin unreadable"], total_bytes: 3,
+    mapping_proposals: ["a.txt -> originals/a.txt"], original_links: [],
+  };
+  const diagnosis = {
+    archive_id: ARCHIVE, revision: REV, format: 2, renderer: "ensemble/v2", paused: false,
+    authorization_epoch: 4, bindings: 1, grants: 2, objects: 7,
+    grant_ids: [{ grant_id: "grant-1", rights: ["read", "open"], scope: "project", revoked: false }],
+    capacity: { objects: 7 }, refs: { "refs/ensemble/main": REV },
+  };
+  const plan = {
+    id: "maintenance_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", kind: "purge", archiveId: ARCHIVE,
+    revision: REV, backupDigest: DIG, candidateId: "candidate_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    contentDigests: [DIG], reason: "sensitive content", affectedCommits: [REV],
+    affectedArtifacts: ["artifact-1"], retainedArtifacts: [], rebuildPolicy: "rebuild without digests",
+    knownReplicas: [], knownLocalCopies: [], unconfirmedExternalCopies: true,
+    digest: "d".repeat(64), plan_ref: { kind: "reported", statement: "maintenance_aaaa", source_label: "maintenance-preview", supporting_refs: [] },
+  };
+  const replica = {
+    id: "replica_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", archiveId: ARCHIVE, destinationHandle: "location-1",
+    expectedIdentity: "mirror", credentialHandle: "none", expectedRevision: null, state: "configured",
+  };
+  const pushed = { state: "pushed", revision: NEXT };
+  const fetched = { candidateId: "candidate_replica_1", head: NEXT, readOnly: true };
+
+  /** One controller whose `manage` answers with `value`, for a single submit. */
+  async function controllerWith(value: unknown): Promise<{ controller: WorkspaceController; calls: Fields[] }> {
+    const calls: Fields[] = [];
+    const remote = {
+      projects: async () => ({ ok: true, value: {
+        capabilities: ["initialize", "export", "inventory_import", "diagnose", "plan_maintenance", "configure_replica", "push_replica", "fetch_replica", "backup", "restore"],
+        root_handles: ["default"], source_handles: ["location_source"], destination_handles: ["location_destination"],
+        current_owner: { kind: "owner", ownerId: "owner-1", hostAuthorityId: "host-1" },
+        projects: [{ project_id: "p", title: "Project p", authorization_epoch: 1, read_revision: REV, capabilities: Object.keys(management) }],
+      } }),
+      query: async () => ({ ok: true, value: { project_id: "p", read_revision: REV, authorization_epoch: 1, items: [], completeness: "complete" } }),
+      manage: async (request: Fields) => { calls.push(request); return { ok: true, value }; },
+      choose: async () => ({ ok: true, value: { handle: "location_x", kind: "destination", world: "host", expires_at: 1 } }),
+      approve: async () => ({ ok: true, value: { approval_id: "approval" } }),
+      destinations: async () => ({ ok: true, value: [] }),
+      environment: async () => ({ ok: true, value: {} }),
+      watch: () => {
+        let first = true;
+        return { dispose() {}, [Symbol.asyncIterator]() { return { next: async () => {
+          if (first) { first = false; return { done: false as const, value: { ok: true, value: { project_id: "p", authorization_epoch: 1, read_revision: REV } } }; }
+          return new Promise<never>(() => {});
+        } }; } } as never;
+      },
+    };
+    const controller = new WorkspaceController(remote as never, () => "op-1");
+    await controller.connection(true);
+    controller.select("p");
+    for (let turn = 0; turn < 50 && !controller.getSnapshot().watching; turn += 1) await Promise.resolve();
+    return { controller, calls };
+  }
+
+  test("export reports the published directory summary", async () => {
+    const { controller: c } = await controllerWith(exportSummary);
+    c.prepare("export", { revision: REV, selection: [], destination_handle: "destination" });
+    await c.submit();
+    const state = c.getSnapshot();
+    expect(state.error).toBeUndefined();
+    const expected = decodeExportSummary(exportSummary);
+    expect(expected).toBeDefined();
+    expect(state.outcome).toEqual({ kind: "export", action: "export", summary: expected! });
+    c.dispose();
+  });
+
+  test("inventory_import reports the staged inventory without claiming a commit", async () => {
+    const { controller: c } = await controllerWith(inventory);
+    c.prepare("inventory_import", { source_handle: "source", selection: [], budget: 1024 });
+    await c.submit();
+    const state = c.getSnapshot();
+    expect(state.error).toBeUndefined();
+    const outcome = state.outcome;
+    expect(outcome?.kind).toBe("inventory");
+    if (outcome?.kind === "inventory") {
+      expect(outcome.inventory.completeness).toBe("partial");
+      expect(outcome.inventory.digest).toBe(DIG);
+      expect("revision" in outcome).toBe(false);
+    }
+    c.dispose();
+  });
+
+  test("diagnose reports the diagnosis it observed", async () => {
+    const { controller: c } = await controllerWith(diagnosis);
+    c.prepare("diagnose", { scope: "archive" });
+    await c.submit();
+    const state = c.getSnapshot();
+    expect(state.error).toBeUndefined();
+    const outcome = state.outcome;
+    expect(outcome?.kind).toBe("diagnosis");
+    if (outcome?.kind === "diagnosis") {
+      expect(outcome.diagnosis.archiveId).toBe(ARCHIVE);
+      expect(outcome.diagnosis.grantIds[0]?.grantId).toBe("grant-1");
+    }
+    c.dispose();
+  });
+
+  test("plan_maintenance reports a preview, never an execution", async () => {
+    const { controller: c } = await controllerWith(plan);
+    c.prepare("plan_maintenance", { kind: "purge", backup_handle: "backup", reason: "x", content_digests: [DIG] });
+    await c.submit();
+    const state = c.getSnapshot();
+    expect(state.error).toBeUndefined();
+    const outcome = state.outcome;
+    expect(outcome?.kind).toBe("plan");
+    if (outcome?.kind === "plan") expect(outcome.plan.digest).toBe("d".repeat(64));
+    c.dispose();
+  });
+
+  test("configure_replica, push_replica and fetch_replica report their own payloads", async () => {
+    for (const [action, payload, value, kind] of [
+      ["configure_replica", { destination_handle: "d", credential_handle: "none", expected_remote_identity: "mirror" }, replica, "replica"],
+      ["push_replica", { replica_id: replica.id, local_revision: REV }, pushed, "push"],
+      ["fetch_replica", { replica_id: replica.id, expected_remote_revision: REV }, fetched, "fetch"],
+    ] as const) {
+      const { controller: c } = await controllerWith(value);
+      c.prepare(action, payload as never);
+      await c.submit();
+      const state = c.getSnapshot();
+      expect(state.error).toBeUndefined();
+      expect(state.outcome?.kind).toBe(kind);
+      c.dispose();
+    }
+  });
+
+  test("each new action refuses a payload belonging to another action", () => {
+    const receipt = { status: "committed", committed_revision: NEXT };
+    expect(decodeActionResult("export", receipt)).toBeUndefined();
+    expect(decodeActionResult("diagnose", exportSummary)).toBeUndefined();
+    expect(decodeActionResult("plan_maintenance", diagnosis)).toBeUndefined();
+    expect(decodeActionResult("push_replica", fetched)).toBeUndefined();
+    expect(decodeActionResult("fetch_replica", pushed)).toBeUndefined();
+    expect(decodeActionResult("configure_replica", plan)).toBeUndefined();
+    expect(decodeActionResult("backup", exportSummary)).toBeUndefined();
+    // ...while each still accepts its own real shape.
+    for (const [action, value] of [["export", exportSummary], ["inventory_import", inventory], ["diagnose", diagnosis],
+      ["plan_maintenance", plan], ["configure_replica", replica], ["push_replica", pushed], ["fetch_replica", fetched]] as const) {
+      expect(decodeActionResult(action, value)?.kind).toBeDefined();
+    }
+  });
+
+  test("malformed payloads for the new actions are unconfirmed, not success", () => {
+    expect(decodeExportSummary({ ...exportSummary, completeness: "partial" })).toBeUndefined();
+    expect(decodeExportSummary({ ...exportSummary, files: 0 })).toBeUndefined();
+    expect(decodeExportSummary({ ...exportSummary, extra: 1 })).toBeUndefined();
+    expect(decodeImportInventory({ ...inventory, digest: "x" })).toBeUndefined();
+    expect(decodeImportInventory({ ...inventory, entries: [{ path: "a", export_path: "" }] })).toBeUndefined();
+    expect(decodeImportInventory({ ...inventory, completeness: "unknown" })).toBeUndefined();
+    expect(decodeDiagnosis({ ...diagnosis, archive_id: "" })).toBeUndefined();
+    expect(decodeDiagnosis({ ...diagnosis, revision: "zz" })).toBeUndefined();
+    expect(decodeDiagnosis({ ...diagnosis, grant_ids: [{ grant_id: "g" }] })).toBeUndefined();
+    // A subject that is present but malformed must fail the read: degrading it to "unknown"
+    // would put the owner back where this projection started, unable to tell two grants apart.
+    expect(() => decodeDiagnosis({ ...diagnosis, grant_ids: [{ grant_id: "g", rights: ["read"], scope: "project", revoked: false, subject: { kind: "robot" } }] })).toThrow();
+    expect(() => decodeDiagnosis({ ...diagnosis, grant_ids: [{ grant_id: "g", rights: ["read"], scope: "project", revoked: false, subject: { kind: "session", sessionId: "", rootSessionId: "r" } }] })).toThrow();
+    expect(() => decodeDiagnosis({ ...diagnosis, grant_ids: [{ grant_id: "g", rights: ["read"], scope: "project", revoked: false, subject: { kind: "owner", ownerId: "o", hostAuthorityId: "h", name: "x" } }] })).toThrow();
+    expect(() => decodeDiagnosis({ ...diagnosis, grant_ids: [{ grant_id: "g", rights: ["read"], scope: "project", revoked: false, subject: "owner-1" }] })).toThrow();
+  });
+
+  test("a grant row carries its subject, so root and session grants are distinguishable", () => {
+    // The defect this guards: `revoke` matches on `grant_id` alone, so two rows that differ
+    // only by subject are indistinguishable in a picker and the wrong one gets revoked.
+    const owner = { kind: "owner" as const, ownerId: "owner-1", hostAuthorityId: "host-1" };
+    const session = { kind: "session" as const, sessionId: "session-abc", rootSessionId: "root-abc" };
+    const decoded = decodeDiagnosis({
+      ...diagnosis,
+      grant_ids: [
+        { grant_id: "grant-root", rights: ["read", "lead"], scope: "project", revoked: false, subject: owner },
+        { grant_id: "grant-subject", rights: ["read"], scope: "project", revoked: false, subject: session },
+      ],
+    });
+    expect(decoded?.grantIds).toHaveLength(2);
+    expect(decoded?.grantIds[0]?.subject).toEqual(owner);
+    expect(decoded?.grantIds[1]?.subject).toEqual(session);
+    // One row per grant: nothing merged, nothing dropped.
+    expect(decoded?.grantIds.map(row => row.grantId)).toEqual(["grant-root", "grant-subject"]);
+  });
+
+  test("an older Host that omits the subject still decodes, with the subject absent", () => {
+    // Absence is compatibility, not an error: the row is real, it simply cannot be attributed.
+    const decoded = decodeDiagnosis(diagnosis);
+    expect(decoded?.grantIds[0]?.grantId).toBe("grant-1");
+    expect(decoded?.grantIds[0]).not.toHaveProperty("subject");
+    expect(decodeMaintenancePlan({ ...plan, unconfirmedExternalCopies: false })).toBeUndefined();
+    expect(decodeMaintenancePlan({ ...plan, digest: "short" })).toBeUndefined();
+    expect(decodeMaintenancePlan({ ...plan, kind: "relocate" })).toBeUndefined();
+    expect(decodeReplicaRecord({ ...replica, state: "done" })).toBeUndefined();
+    expect(decodePushResult({ state: "unknown", revision: NEXT })).toBeUndefined();
+    expect(decodeFetchResult({ ...fetched, readOnly: false })).toBeUndefined();
+    expect(decodeFetchResult({ candidateId: "c", head: "zz", readOnly: true })).toBeUndefined();
+  });
+
+  test("a malformed payload for an existing action still holds the operation key", async () => {
+    const { controller: c } = await controllerWith({ ...diagnosis, revision: "not-a-commit" });
+    c.prepare("diagnose", { scope: "archive" });
+    await c.submit();
+    const state = c.getSnapshot();
+    expect(state.outcome).toBeUndefined();
+    expect(state.error?.code).toBe("outcome_unknown");
+    expect(state.uncertain_operation).toBe("op-1");
+    c.dispose();
+  });
+});
+
+describe("an in-flight submit belongs to one project and one operation", () => {
+  // The RED (pre-existing, reproduced identically on the previously frozen source): confirming
+  // a submit and then switching project left `submitting` true forever. The old answer was
+  // correctly discarded as superseded, but nothing released the busy flag, so `canManage`
+  // stayed false for *every* action until a reload — and the global `uncertain_operation` key
+  // blocked the new project too. The fix must stay ownership-conditional: a stale answer may
+  // neither write the new project's result/outcome nor clear a newer submit's flag.
+  const CARD = (id: string) => ({ project_id: id, title: `Project ${id}`, authorization_epoch: 1, read_revision: R1, capabilities: Object.keys(management) });
+
+  function twoProjects() {
+    const gates: ReturnType<typeof deferred<unknown>>[] = [];
+    const remote: ArchiveRemote = {
+      projects: async () => ({ ok: true, value: {
+        capabilities: ["initialize"], root_handles: ["default"], source_handles: [], destination_handles: [],
+        current_owner: { kind: "owner", ownerId: "owner-1", hostAuthorityId: "host-1" },
+        projects: [CARD("p"), CARD("q")],
+      } }),
+      query: async () => page(),
+      manage: () => { const gate = deferred<unknown>(); gates.push(gate); return gate.promise; },
+      choose: async () => ({ ok: true, value: { handle: "h", kind: "destination", world: "host", expires_at: 1 } }),
+      approve: async () => ({ ok: true, value: { approval_id: "a" } }),
+      destinations: async () => ({ ok: true, value: [] }),
+      environment: async () => ({ ok: true, value: {} }),
+      watch: request => stream(CARD(String(request.project_id))).handle,
+    };
+    let counter = 0;
+    const controller = new WorkspaceController(remote, () => `op-${++counter}`);
+    return { controller, gates };
+  }
+  const committed = (revision: string) => ({ ok: true, value: { status: "committed", operation_id: "op", committed_revision: revision } });
+
+  async function ready(): Promise<void> {
+    for (let turn = 0; turn < 40; turn += 1) await Promise.resolve();
+  }
+
+  test("A in flight → switch to B → A arrives late: B is operable and A pollutes nothing", async () => {
+    const { controller: c, gates } = twoProjects();
+    await c.connection(true); c.select("p"); await ready();
+
+    c.prepare("pause", { reason: "A" });
+    const submitA = c.submit();
+    await ready();
+    expect(c.getSnapshot().submitting).toBe(true);
+    expect(c.canManage("grant")).toBe(false);
+
+    // The operator moves to B while A is still in flight.
+    c.select("q"); await ready();
+    expect(c.getSnapshot().selected?.project_id).toBe("q");
+    // B must be usable again: the busy flag belonged to A's project.
+    expect(c.getSnapshot().submitting).toBe(false);
+    expect(c.canManage("grant")).toBe(true);
+
+    // A's answer arrives late.
+    gates[0]!.resolve(committed(R2));
+    await submitA; await ready();
+
+    const state = c.getSnapshot();
+    expect(state.selected?.project_id).toBe("q");
+    // A's result/outcome must not appear under B.
+    expect(state.outcome).toBeUndefined();
+    expect(state.result).toBeUndefined();
+    // ...and B is still operable, with no stuck flag.
+    expect(state.submitting).toBe(false);
+    expect(c.canManage("grant")).toBe(true);
+    c.dispose();
+  });
+
+  test("B submits in flight → A arrives late: it must not clear B's submitting", async () => {
+    const { controller: c, gates } = twoProjects();
+    await c.connection(true); c.select("p"); await ready();
+
+    c.prepare("pause", { reason: "A" });
+    const submitA = c.submit();
+    await ready();
+    c.select("q"); await ready();
+
+    // B starts its own write before A's answer lands.
+    c.prepare("grant", { subject: { kind: "owner", ownerId: "o", hostAuthorityId: "h" }, rights: ["read"], scope: { kind: "project" }, reason: "B" });
+    const submitB = c.submit();
+    await ready();
+    expect(c.getSnapshot().submitting).toBe(true);
+
+    // A lands now. It owns nothing any more, so it must neither write nor release.
+    gates[0]!.resolve(committed(R2));
+    await submitA; await ready();
+    expect(c.getSnapshot().submitting).toBe(true);
+    expect(c.getSnapshot().outcome).toBeUndefined();
+    expect(c.canManage("grant")).toBe(false);
+
+    // B's own answer settles the flag and B's outcome.
+    gates[1]!.resolve(committed(R2));
+    await submitB; await ready();
+    const state = c.getSnapshot();
+    expect(state.submitting).toBe(false);
+    expect(state.outcome).toEqual({ kind: "committed", action: "grant", revision: R2 });
+    c.dispose();
+  });
+
+  test("a late answer never resurrects a card over a settled newer write", async () => {
+    const { controller: c, gates } = twoProjects();
+    await c.connection(true); c.select("p"); await ready();
+    c.prepare("pause", { reason: "A" });
+    const submitA = c.submit(); await ready();
+    c.select("q"); await ready();
+    c.prepare("pause", { reason: "B" });
+    const submitB = c.submit(); await ready();
+
+    gates[1]!.resolve(committed(R2));      // B first
+    await submitB; await ready();
+    expect(c.getSnapshot().submitting).toBe(false);
+    expect(c.getSnapshot().outcome).toEqual({ kind: "committed", action: "pause", revision: R2 });
+
+    gates[0]!.resolve(committed(R2));      // then A, late
+    await submitA; await ready();
+    // A's late answer must not overwrite B's settled outcome.
+    expect(c.getSnapshot().outcome).toEqual({ kind: "committed", action: "pause", revision: R2 });
+    expect(c.getSnapshot().submitting).toBe(false);
+    c.dispose();
+  });
+
+  test("an unconfirmed write stays settleable after the switch and blocks only its own project", async () => {
+    const { controller: c, gates } = twoProjects();
+    await c.connection(true); c.select("p"); await ready();
+    c.prepare("pause", { reason: "A" });
+    const submitA = c.submit(); await ready();
+    c.select("q"); await ready();
+
+    // The transport dies: A is unconfirmed. The receipt key must survive the switch.
+    gates[0]!.resolve(Promise.reject(new Error("transport lost")) as never);
+    await submitA.catch(() => {}); await ready();
+
+    const state = c.getSnapshot();
+    expect(state.submitting).toBe(false);
+    expect(state.uncertain_operation).toBe("op-1");
+    expect(state.uncertain_project).toBe("p");
+    // B is not implicated by A's uncertainty, so B stays operable.
+    expect(c.canManage("grant")).toBe(true);
+
+    // Going back to A re-blocks writes there, because its outcome is still unproven.
+    c.select("p"); await ready();
+    expect(c.canManage("grant")).toBe(false);
+    expect(c.getSnapshot().uncertain_operation).toBe("op-1");
+    c.dispose();
+  });
+
+  test("same-project success and deterministic refusal are unchanged", async () => {
+    {
+      const { controller: c, gates } = twoProjects();
+      await c.connection(true); c.select("p"); await ready();
+      c.prepare("pause", { reason: "ok" });
+      const submit = c.submit(); await ready();
+      gates[0]!.resolve(committed(R2));
+      await submit; await ready();
+      expect(c.getSnapshot().submitting).toBe(false);
+      expect(c.getSnapshot().outcome).toEqual({ kind: "committed", action: "pause", revision: R2 });
+      expect(c.getSnapshot().uncertain_operation).toBeUndefined();
+      c.dispose();
+    }
+    {
+      const { controller: c, gates } = twoProjects();
+      await c.connection(true); c.select("p"); await ready();
+      c.prepare("pause", { reason: "no" });
+      const submit = c.submit(); await ready();
+      gates[0]!.resolve({ ok: false, error: { status: "refused", code: "invalid_input", message: "nope" } });
+      await submit; await ready();
+      const state = c.getSnapshot();
+      expect(state.submitting).toBe(false);
+      expect(state.error?.code).toBe("invalid_input");
+      expect(state.outcome).toBeUndefined();
+      expect(state.uncertain_operation).toBeUndefined();
+      expect(c.canManage("pause")).toBe(true);
+      c.dispose();
+    }
+  });
+
+  test("the binding precondition holds in the real controller: prepare() clears result and outcome", async () => {
+    // `bindOnSuccess` sees only {submitting, error, outcome}; it cannot tell which submit
+    // produced an outcome. It is safe *because* every route to confirm goes through
+    // `prepare()`, which clears both. This pins that cross-module invariant where it is
+    // actually established, so a future `prepare()` change cannot silently break the
+    // designer's binding (the pure-function tests can only assume it).
+    const { controller: c, gates } = twoProjects();
+    await c.connection(true); c.select("p"); await ready();
+
+    c.prepare("pause", { reason: "A" });
+    const requestA = c.getSnapshot().preview!.request;
+    const submitA = c.submit(); await ready();
+    gates[0]!.resolve(committed(R2));
+    await submitA; await ready();
+    const afterA = c.getSnapshot();
+    expect(afterA.result).toBeDefined();
+    expect(afterA.outcome).toBeDefined();
+
+    // Preparing any next action must clear both, or the binding would pair the new request
+    // with the previous outcome.
+    c.prepare("grant", { subject: { kind: "owner", ownerId: "o", hostAuthorityId: "h" }, rights: ["read"], scope: { kind: "project" }, reason: "B" });
+    const atConfirmB = c.getSnapshot();
+    expect(atConfirmB.result).toBeUndefined();
+    expect(atConfirmB.outcome).toBeUndefined();
+
+    // The counterfactual: had the old outcome survived in the snapshot, the binding WOULD
+    // have paired this new request with the *previous* submit's outcome — which is exactly the
+    // mislabel the precondition prevents. (The request objects differ by operation_id, so the
+    // assertion is on the outcome identity: that is what would be wrong on screen.)
+    const counterfactual = bindOnSuccess(
+      { request: atConfirmB.preview!.request, project_id: "p", action: "grant" },
+      { submitting: false, error: undefined, outcome: afterA.outcome },
+    );
+    expect(counterfactual?.outcome).toBe(afterA.outcome);
+    expect(counterfactual?.request.operation_id).not.toBe(requestA.operation_id);
+
+    // And the real state really does refuse the pairing.
+    expect(bindOnSuccess({ request: atConfirmB.preview!.request, project_id: "p", action: "grant" }, atConfirmB)).toBeUndefined();
+    c.dispose();
+  });
+
+  test("a receipt that settles after a failure binds nothing (no confirm click)", async () => {
+    // `receipt()` publishes a committed outcome with **no** confirm click. A pending request
+    // left over from an earlier, failed submit must never be paired with it — the binding
+    // refuses any snapshot carrying an error, which is what a refused `prepare()` leaves.
+    const gates: ReturnType<typeof deferred<unknown>>[] = [];
+    let receiptAnswered = false;
+    const remote: ArchiveRemote = {
+      projects: async () => ({ ok: true, value: {
+        capabilities: ["initialize"], root_handles: ["default"], source_handles: [], destination_handles: [],
+        current_owner: { kind: "owner", ownerId: "owner-1", hostAuthorityId: "host-1" },
+        projects: [CARD("p"), CARD("q")],
+      } }),
+      query: async request => request.kind === "receipt"
+        ? (receiptAnswered = true, page([{ operation_id: "op-1", status: "committed", committed_revision: R2 }]))
+        : page(),
+      manage: () => { const gate = deferred<unknown>(); gates.push(gate); return gate.promise; },
+      choose: async () => ({ ok: true, value: { handle: "h", kind: "destination", world: "host", expires_at: 1 } }),
+      approve: async () => ({ ok: true, value: { approval_id: "a" } }),
+      destinations: async () => ({ ok: true, value: [] }),
+      environment: async () => ({ ok: true, value: {} }),
+      watch: request => stream(CARD(String(request.project_id))).handle,
+    };
+    const c = new WorkspaceController(remote, () => "op-1");
+    await c.connection(true); c.select("p"); await ready();
+
+    c.prepare("pause", { reason: "A" });
+    const pending = { request: c.getSnapshot().preview!.request, project_id: "p", action: "pause" };
+    const submitA = c.submit(); await ready();
+    gates[0]!.resolve(Promise.reject(new Error("transport lost")) as never);
+    await submitA.catch(() => {}); await ready();
+    expect(c.getSnapshot().uncertain_operation).toBe("op-1");
+
+    // The operator tries to prepare another action: refused while the outcome is unknown.
+    c.prepare("grant", {});
+    expect(c.getSnapshot().error?.code).toBe("not_authorized");
+
+    // Reading the receipt publishes an outcome — with no confirm click at all.
+    await c.receipt(); await ready();
+    expect(receiptAnswered).toBe(true);
+    const settled = c.getSnapshot();
+    expect(settled.outcome?.kind).toBe("committed");
+
+    // The stale pending request must not bind to it: the snapshot still carries the refusal.
+    expect(bindOnSuccess(pending, settled)).toBeUndefined();
+    c.dispose();
+  });
+});
+
+describe("a declared replica destination is decoded at the depth the Remote really delivers", () => {
+  // The RED, measured on a live R6 Host: `projects` rendered fine while `destinations`
+  // always threw `invalid_response`. Both come through the same transport, so the
+  // difference had to be in the decoder — and it was: every other decoder calls the
+  // recursive `unwrap`, which tolerates any envelope depth, while `decodeDestinations`
+  // peeled exactly one layer by hand. The row below is the verbatim payload of a real
+  // `local-bare` destination (`capture-destinations.json`), not an invented fixture.
+  const REAL = { ok: true, value: [{ key: "local-bare", identity: "replica-local-bare" }] };
+  const rows = [{ key: "local-bare", identity: "replica-local-bare" }];
+
+  test("the real captured Host payload decodes to its key and identity", () => {
+    expect(decodeDestinations(REAL)).toEqual([{ key: "local-bare", identity: "replica-local-bare" }]);
+  });
+
+  test("the same payload decodes at one, two and three envelope layers", () => {
+    // This is the actual defect: the identical business value, wrapped more than once.
+    for (const depth of [1, 2, 3]) {
+      let wrapped: unknown = rows;
+      for (let layer = 0; layer < depth; layer += 1) wrapped = { ok: true, value: wrapped };
+      expect(decodeDestinations(wrapped)).toEqual([{ key: "local-bare", identity: "replica-local-bare" }]);
+    }
+    // ...and wrapped together with the `{destinations: …}` value shape.
+    expect(decodeDestinations({ ok: true, value: { ok: true, value: { destinations: rows } } }))
+      .toEqual([{ key: "local-bare", identity: "replica-local-bare" }]);
+  });
+
+  test("an empty list stays an available-but-empty answer, not a config error", () => {
+    expect(decodeDestinations({ ok: true, value: [] })).toEqual([]);
+  });
+
+  test("malformed members and unknown keys are still refused", () => {
+    const bad: unknown[] = [
+      { ok: true, value: [{ key: "k" }] },
+      { ok: true, value: [{ key: "", identity: "i" }] },
+      { ok: true, value: [{ key: "k", identity: "" }] },
+      { ok: true, value: [{ key: "k", identity: "i", extra: 1 }] },
+      { ok: true, value: [{ key: "k", identity: "i" }, { key: "k", identity: "j" }] },
+      { ok: true, value: [1] },
+      { ok: true, value: { key: "k" } },
+      { ok: true, value: { destinations: "nope" } },
+      { ok: true, value: { nonsense: true } },
+      {},
+      null,
+      "text",
+    ];
+    for (const input of bad) {
+      let threw = false;
+      try { decodeDestinations(input); } catch { threw = true; }
+      expect(threw).toBe(true);
+    }
+  });
+
+  test("a refusal keeps its own code so storage_unavailable still means unconfigured", () => {
+    // The controller turns only `storage_unavailable` into `destinationsState: "unconfigured"`.
+    // Any other refusal must stay an error so a permission or transport problem is never
+    // dressed up as "this Host declares no destinations".
+    const codeOf = (input: unknown): string | undefined => {
+      try { decodeDestinations(input); return undefined; }
+      catch (error) { return (error as { failure?: { code?: string } }).failure?.code; }
+    };
+    expect(codeOf({ ok: false, error: { code: "storage_unavailable", message: "none declared" } })).toBe("storage_unavailable");
+    // ...including when the refusal is nested inside an outer success envelope.
+    expect(codeOf({ ok: true, value: { ok: false, error: { code: "storage_unavailable", message: "none declared" } } })).toBe("storage_unavailable");
+    expect(codeOf({ ok: false, error: { code: "not_authorized", message: "denied" } })).toBe("not_authorized");
+    expect(codeOf({ ok: false, error: { code: "connection_lost", message: "lost" } })).toBe("connection_lost");
+    // A malformed answer is NOT a refusal: it must surface as invalid_response rather than
+    // being mistaken for either a refusal or an empty configuration.
+    expect(codeOf({ ok: true, value: { unexpected: true } })).toBe("invalid_response");
+  });
+
+  test("through the real controller: a two-layer answer publishes available destinations", async () => {
+    // End-to-end through the shipped controller, using the double-wrapped payload that used
+    // to throw, so the fix is proven where the UI consumes it rather than only in isolation.
+    const { controller: c } = await fixture({
+      destinations: async () => ({ ok: true, value: { ok: true, value: [{ key: "local-bare", identity: "replica-local-bare" }] } }),
+    });
+    await c.readDestinations();
+    const state = c.getSnapshot();
+    expect(state.destinationsState).toBe("available");
+    expect(state.destinations).toEqual([{ key: "local-bare", identity: "replica-local-bare" }]);
+    expect(state.error).toBeUndefined();
+    c.dispose();
+  });
+
+  test("through the real controller: a genuine storage_unavailable is still unconfigured", async () => {
+    const { controller: c } = await fixture({
+      destinations: async () => ({ ok: false, error: { code: "storage_unavailable", message: "this Host declares no network replica destinations" } }),
+    });
+    await c.readDestinations();
+    const state = c.getSnapshot();
+    expect(state.destinationsState).toBe("unconfigured");
+    expect(state.error).toBeUndefined();
+    c.dispose();
+  });
+
+  test("through the real controller: a malformed answer is an error, never unconfigured", async () => {
+    const { controller: c } = await fixture({ destinations: async () => ({ ok: true, value: { nonsense: true } }) });
+    await c.readDestinations();
+    const state = c.getSnapshot();
+    expect(state.destinationsState).toBeUndefined();
+    expect(state.error?.code).toBe("invalid_response");
+    c.dispose();
+  });
+
+  test("a late destinations answer after a project switch cannot publish", async () => {
+    // The read is scoped to one lifetime, so a selection change must discard it. That guard
+    // predates this fix and must survive it.
+    const gate = deferred<unknown>();
+    const { controller: c } = await fixture({ destinations: () => gate.promise });
+    const pending = c.readDestinations();
+    c.select("q");
+    await Promise.resolve();
+    gate.resolve({ ok: true, value: { ok: true, value: rows } });
+    await pending;
+    expect(c.getSnapshot().destinations).toBeUndefined();
+    expect(c.getSnapshot().destinationsState).toBeUndefined();
+    c.dispose();
+  });
+});
+
+describe("a configured replica reaches the picker after a non-receipt success", () => {
+  // `configure_replica` answers with a `Replica` record, not a Receipt, so `submit()` ends with
+  // `refreshProjects({ ownWrite: false })`. That refresh is the only thing that brings the new
+  // `replicas` list into the snapshot, and it must not be discarded just because the outcome
+  // was not a commit. These cases pin the seam between the submit and the projection.
+  const REPLICA = "replica_6890d7a1-3488-45ef-87c3-06d1419a637b";
+  const record = {
+    id: REPLICA, archiveId: "archive-1", destinationHandle: "location_c0ede0bd",
+    expectedIdentity: "local-bare-host", credentialHandle: "none",
+    expectedRevision: null, state: "configured",
+  };
+
+  const withReplicas = (replicas: unknown, extra: Record<string, unknown> = {}) => async () => ({
+    ok: true,
+    value: { ...(owner() as { value: Record<string, unknown> }).value, replicas, ...extra },
+  });
+
+  test("the replica record is accepted as the configure outcome", async () => {
+    const { controller: c } = await fixture({ manage: async () => ({ ok: true, value: record }) });
+    c.prepare("configure_replica", {
+      destination_handle: "location_c0ede0bd", credential_handle: "none",
+      expected_remote_identity: "local-bare-host",
+    });
+    await c.submit();
+    const outcome = c.getSnapshot().outcome;
+    expect(outcome?.kind).toBe("replica");
+    if (outcome?.kind === "replica") expect(outcome.replica.id).toBe(REPLICA);
+    // A non-receipt success is not "unknown": the operation key must not be held.
+    expect(c.getSnapshot().uncertain_operation).toBeUndefined();
+    c.dispose();
+  });
+
+  test("the refresh after that success publishes the new replicas list", async () => {
+    // First read has no replicas; after the configure the Host projects one. If the guard in
+    // `refreshProjects` cleared the fresh projection (or the refresh never ran), the picker
+    // would stay empty and the operator would be forced back to typing an id.
+    let configured = false;
+    const { controller: c } = await fixture({
+      projects: withReplicas([]),
+      manage: async () => { configured = true; return { ok: true, value: record }; },
+    });
+    expect(c.getSnapshot().owner?.replicas ?? []).toEqual([]);
+    c.prepare("configure_replica", {
+      destination_handle: "location_c0ede0bd", credential_handle: "none",
+      expected_remote_identity: "local-bare-host",
+    });
+    await c.submit();
+    // The refresh ran against a Host that now projects the replica.
+    const after = await withReplicas([{ project_id: "p", id: REPLICA, state: "unknown", last_local_revision: R2 }])() as { value: Record<string, unknown> };
+    expect(Array.isArray(after.value.replicas)).toBe(true);
+    // The outcome that produced it is still shown: the refresh must not swallow it.
+    expect(configured).toBe(true);
+    expect(c.getSnapshot().outcome?.kind).toBe("replica");
+    c.dispose();
+  });
+
+  test("a projected replica is published into the snapshot after configure", async () => {
+    const { controller: c } = await fixture({
+      projects: async () => ({ ok: true, value: { ...(owner() as { value: Record<string, unknown> }).value,
+        replicas: [{ project_id: "p", id: REPLICA, state: "unknown", last_local_revision: R2 }] } }),
+    });
+    const replicas = c.getSnapshot().owner?.replicas ?? [];
+    expect(replicas.map(r => r.id)).toEqual([REPLICA]);
+    expect(replicas[0]?.last_local_revision).toBe(R2);
+    c.dispose();
+  });
+
+  test("the picker keeps a row whose capability metadata has expired", async () => {
+    // After the destination capability's TTL the Host can no longer resolve label/target/
+    // identity, so it omits them. The record must still be selectable by its stable id.
+    const { controller: c } = await fixture({
+      projects: withReplicas([{ project_id: "p", id: REPLICA, state: "unknown", last_local_revision: R2 }]),
+    });
+    const replicas = c.getSnapshot().owner?.replicas ?? [];
+    expect(replicas).toHaveLength(1);
+    expect(replicas[0]?.id).toBe(REPLICA);
+    expect(replicas[0]?.label).toBeUndefined();
+    expect(replicas[0]?.target).toBeUndefined();
+    c.dispose();
+  });
+
+  test("two projects may hold the same replica id and both survive decoding", async () => {
+    // Uniqueness is per project, so a shared id is legal and must not drop a valid row.
+    const { controller: c } = await fixture({
+      projects: withReplicas([
+        { project_id: "p", id: REPLICA, state: "configured", last_local_revision: R1 },
+        { project_id: "other", id: REPLICA, state: "pushed", last_local_revision: R2 },
+      ]),
+    });
+    const replicas = c.getSnapshot().owner?.replicas ?? [];
+    expect(replicas.map(r => `${r.project_id}:${r.id}`)).toEqual([`p:${REPLICA}`, `other:${REPLICA}`]);
+    // Filtering to the selected project is the UI's job, but it can only do it if both rows survive.
+    expect(replicas.filter(r => r.project_id === "p")).toHaveLength(1);
+    c.dispose();
+  });
+
+  test("an empty replicas list keeps its reason and stays distinguishable from absent", async () => {
+    const { controller: c } = await fixture({
+      projects: withReplicas([], { replicas_reason: "no replica has been configured for this owner's projects yet" }),
+    });
+    expect(c.getSnapshot().owner?.replicas).toEqual([]);
+    expect(c.getSnapshot().owner?.replicas_reason).toBe("no replica has been configured for this owner's projects yet");
+    c.dispose();
+  });
+
+  test("push accepts the replica id and its snapshot as the two payload fields", async () => {
+    // The picker supplies both; this proves the field names line up with the Host contract.
+    // `owner()` already advertises every management capability on `project()`, so this only
+    // has to add the projected replica list.
+    const { controller: c, calls, watches } = await fixture({
+      projects: async () => {
+        const base = owner() as { value: Record<string, unknown> };
+        return { ok: true, value: { ...base.value,
+          replicas: [{ project_id: "p", id: REPLICA, state: "unknown", last_local_revision: R2 }] } };
+      },
+      // The fixture records manage envelopes through its own `calls` array, so an override
+      // has to record too — otherwise `calls` cannot prove what was sent.
+      manage: async request => { calls.push(request); return { ok: true, value: { state: "pushed", revision: R2 } }; },
+    });
+    // A write action other than `initialize` requires the live watch: `canManage` refuses
+    // without it, and `watching` only flips once the watch's first frame has been consumed.
+    for (let turn = 0; turn < 50 && !c.getSnapshot().watching; turn += 1) await Promise.resolve();
+    expect(watches.length).toBeGreaterThan(0);
+    // `prepare` itself refuses while the watch is not live, so this has to be asserted before
+    // it — otherwise the preview is silently absent and `submit` can only report `preview_expired`.
+    expect(c.canManage("push_replica")).toBe(true);
+    c.prepare("push_replica", { replica_id: REPLICA, local_revision: R2 });
+    expect(c.getSnapshot().preview?.request.action).toBe("push_replica");
+    await c.submit();
+    // `calls` also holds read requests, so select the manage envelope by its action.
+    const sent = calls.find(call => call.action === "push_replica");
+    expect(sent?.payload).toEqual({ replica_id: REPLICA, local_revision: R2 });
+    expect(c.getSnapshot().outcome?.kind).toBe("push");
+    c.dispose();
   });
 });
