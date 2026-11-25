@@ -287,6 +287,8 @@ export const zh: Record<LocaleKey, string> = {
   actionsSubmitting: "操作正在提交。",
   actionsReviewFirst: "请先审阅变更。",
   actionsChangedSinceReview: "表单自审阅后已变更——请重新审阅。",
+  actionsStaleReview: "档案在此次审阅后已移动到更新的快照。请取消并针对新头部重新审阅后再提交。",
+  actionsStaleReview: "The archive moved to a newer snapshot since this review. Cancel and review again against the new head before submitting.",
   actionsDirty: "有未保存变更",
   actionsReviewed: "已审阅",
   actionsReady: "待审阅",

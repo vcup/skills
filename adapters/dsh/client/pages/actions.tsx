@@ -32,6 +32,7 @@ import {
   ScopeControl, SelectionControl, SourceControl, SubjectControl, TextListControl,
 } from "./fields.tsx";
 import { Button, DefinitionList, Disclosure, Field, Input, Select, StatusPill, Textarea } from "../ui/primitives.tsx";
+import { EnvironmentSection } from "./environment-section.tsx";
 
 /** The access actions shown when a project is bound (initialize/bind are bootstrap-only). */
 const BOUND_ACCESS: readonly ManagementAction[] = ["grant", "revoke", "rebind", "takeover", "assign_reviewer", "pause", "resume"];
@@ -176,7 +177,8 @@ function SpecField({ spec, value, onChange, error, state, projectId, t }: {
 }
 
 /** The surface. `projectId === ""` is the bootstrap (unbound) profile. */
-export function ActionsView({ t, state, controller, projectId, openSegment }: SegmentViewProps): ReactNode {
+export function ActionsView(props: SegmentViewProps): ReactNode {
+  const { t, state, controller, projectId, openSegment } = props;
   const bound = projectId !== "";
   const owner: OwnerContext | undefined = state.owner;
   const canInitialize = owner?.capabilities.includes("initialize") === true;
@@ -225,6 +227,14 @@ export function ActionsView({ t, state, controller, projectId, openSegment }: Se
   const blockedByUncertainty = state.uncertain_operation !== undefined;
   const canManage = controller.canManage(action);
   const localError = state.status === "ready" && state.error !== undefined ? state.error : undefined;
+  // A reviewed write is pinned to the snapshot it was prepared against. When the watch
+  // delivers `newer_revision`, the pinned payload is now stale: `controller.submit()` would
+  // send `expected_revision = preview.revision` into a guaranteed Host `revision_conflict`.
+  // We keep the frozen review visible (it is evidence of what was reviewed) but make it
+  // non-submittable until the operator re-reviews against the new head. We do NOT force
+  // `cancelPreview()`: silently discarding a reviewed payload is a destructive act, and the
+  // review panel stays readable while its own submit button explains why it is disabled.
+  const stalePreview = preview !== undefined && state.newer_revision !== undefined;
 
   const setValue = (name: string, value: string): void => {
     setValues(prev => ({ ...prev, [name]: value }));
@@ -255,8 +265,13 @@ export function ActionsView({ t, state, controller, projectId, openSegment }: Se
   };
 
   const reviewDisabledReason = blockedByUncertainty ? t("receipt") : state.submitting ? t("actionsSubmitting") : !canManage ? t("forbidden") : undefined;
+  // A stale preview is the strongest non-uncertainty block: the snapshot the review was pinned
+  // to has moved, so submitting is a guaranteed Host `revision_conflict`. Order matters: stale
+  // outranks `dirty` and `submitting`, and both stay behind `blockedByUncertainty` (the
+  // ambiguous write is the only state with a single recovery action, `receipt()`).
   const submitDisabledReason = blockedByUncertainty ? t("receipt")
     : state.submitting ? t("actionsSubmitting")
+    : stalePreview ? t("actionsStaleReview")
     : preview === undefined ? t("actionsReviewFirst")
     : dirty ? t("actionsChangedSinceReview")
     : !canManage ? t("forbidden") : undefined;
@@ -349,18 +364,25 @@ export function ActionsView({ t, state, controller, projectId, openSegment }: Se
     </aside>
   );
 
+  // Environment preferences live at the TOP of the bound sheet, before the action picker: a
+  // secondary capability, and one with its own ledger. It is mounted only when the project is
+  // bound — on the bootstrap path there is no project, and the environment ledger is read
+  // through a project's owner authority, so a section there could only guess.
   return (
-    <div className={preview !== undefined ? "ens-review-split" : undefined}>
-      {!bound && !canInitialize ? (
-        <p className="ensemble-muted">{t("stateUnboundOwnerBody")}</p>
-      ) : preview !== undefined ? (
-        <>
-          {formColumn}
-          {reviewPanel}
-        </>
-      ) : (
-        formColumn
-      )}
-    </div>
+    <>
+      {bound ? <EnvironmentSection {...props} /> : null}
+      <div className={preview !== undefined ? "ens-review-split" : undefined}>
+        {!bound && !canInitialize ? (
+          <p className="ensemble-muted">{t("stateUnboundOwnerBody")}</p>
+        ) : preview !== undefined ? (
+          <>
+            {formColumn}
+            {reviewPanel}
+          </>
+        ) : (
+          formColumn
+        )}
+      </div>
+    </>
   );
 }
