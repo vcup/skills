@@ -80,7 +80,7 @@ Rules that do not soften during migration:
 
 The migration is two owner steps on the authenticated surface, plus a stop
 statement. Both steps are `manage` actions, reachable from the Client's
-management tab and from the CLI:
+`Owner actions ⋯` sheet and from the CLI:
 
 1. **Preview.** `plan_maintenance` with `kind: "legacy_upgrade"` and a
    `source_handle` for the old archive location. The result inventories the old

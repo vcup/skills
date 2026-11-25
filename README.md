@@ -18,13 +18,18 @@ published to a registry and none has a remote install address**.
 |---|---|---|
 | Pure skill | `skills/ensemble/`, committed and generated from `content/` | Installable from this Git repository today |
 | OMP package | `@vcup/skills@0.2.0`, staging root | Local artifact only |
-| DSH ensemble package | `dsh-ensemble@1.0.0`, tarball | Local candidate: the same frozen bytes passed the full `release-check` on DSH `0.2.2-rc.4` and `0.2.2-rc.5` (Linux); not published to a registry and not pushed to a remote |
+| DSH ensemble package | `dsh-ensemble@1.0.0`, tarball | Local candidate: one frozen pre-redesign byte passed the full `release-check` on DSH `0.2.2-rc.4` and `0.2.2-rc.5` (Linux); not published to a registry and not pushed to a remote. The Client has been rewritten since (see below), so that run does not cover the current bytes |
 | DSH subagent-wait plugin | `dsh-agent-wait@1.0.0`, tarball | Local candidate with its own release gate |
 
 "Local candidate" is a precise claim: one frozen artifact was built, installed with
 the ordinary installer, and put through the strict `release-check` door on both
 tested Linux releases (`0.2.2-rc.4` and `0.2.2-rc.5`), including the authenticated
-browser UI and the cross-container source gate. The boundaries that remain are the
+browser UI and the cross-container source gate. The browser Client has since been
+replaced — the sidebar entry and keyed `main` page became one `conversation.view`
+tab, and the project is now derived from the session rather than picked — so the
+component gate was renegotiated and re-run on the new Client (`17 checks`), while
+the authenticated gate has **not** been executed against it: it needs a live `dsh`
+CLI and a browser. The boundaries that remain are the
 ones [production status](docs/PRODUCTION.md#current-status) lists: nothing is
 published, no remote CI run exists, no cross-host/WAN/TLS replica is claimed, no
 physical-host isolation is claimed, and nothing here says anything about any
@@ -134,7 +139,8 @@ That refusal is deliberate: a caller cannot name its own world.
 
 **First use.** Start the Host and create the archive for your project: the first
 owner action is the `manage` → `initialize` request, reachable from the Client's
-management tab (the CLI sends the same `request` object). Supply `initial_grants`
+`Owner actions ⋯` sheet in the session where the archive's Workspace is open (the
+CLI sends the same `request` object). Supply `initial_grants`
 with a real subject — `{"kind":"owner","ownerId":…,"hostAuthorityId":…}` or
 `{"kind":"session","sessionId":…,"rootSessionId":…}` — or the request is refused as
 `invalid_input`. The probe-era `initialize`/`bind` wire methods are retired for

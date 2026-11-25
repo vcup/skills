@@ -120,7 +120,7 @@ Loader 门只证明插件**能加载**；生产门证明**已安装的产品能�
 | Target | 覆盖 | 参数 / 条件 |
 |---|---|---|
 | `product-check` | 标准安装候选 tarball → 真实 AgentLoop 写入、已认证 owner HTTP Remote、随包 headless CLI | `INSTALL_DIR`、已构建候选 |
-| `client-check` | 打包 Client factory 在真实浏览器、官方 `ClientModuleSystem` 与发布的 SlotRegistry renderer 中运行 | 追加 `BROWSER`、`SLOTS` |
+| `client-check` | 打包 Client factory 在真实浏览器、官方 `ClientModuleSystem` 与发布的 SlotRegistry renderer 中运行；fixture 自带替代标签条（`conversation.view` 的真实 strip、pin 与 More 菜单在 `dsh-client-ui-conversation` 里，本安装无法加载），所以它证明插件贡献与面板行为，不证明 Host 原生界面 | 追加 `BROWSER`、`SLOTS` |
 | `maintenance-check` | 真实内核上的**引擎回归**：导入导出、备份、恢复、迁移、迁移位置、复制与受批准清除 | `INSTALL_DIR` |
 | `maintenance-live-check` | **已安装产品**经随包 CLI 对真实 Host 的维护实跑（发布门调用的是这个，引擎回归不能替代它） | `INSTALL_DIR`、`PACKAGE` |
 | `replica-acceptance-check` | 独立复制的 typed 反例（真实已认证 HTTP） | `INSTALL_DIR` |
@@ -258,6 +258,7 @@ Loader 门只证明插件**能加载**；生产门证明**已安装的产品能�
 ## 未验边界
 
 - **认证界面门已在冻结候选上通过。** `auth-ui-check` 是发布门的必要组成部分，在 rc.4 与 rc.5 上各执行过一次；门在缺浏览器时仍 exit 2，不会 skip。
+- **Client 重写之后，`auth-ui-check` 尚未重跑。** 打开面板那一步已改为点击 `[data-conversation-tabs]` 里的 `Ensemble` 标签页并断言 `aria-selected`（`9fcb672`），但浏览器阶段的其余锚点仍按重写前的界面（`Projects & access`、`Current work`、面板头部项目下拉）。它需要真实 `dsh` CLI 与浏览器；在重跑之前，任何“已认证 UI 覆盖新界面”的说法都不成立。
 - **类型闭包的边界要读准。** 闭包检查覆盖 `.ts`/`.tsx`/`.mts`/`.cts`；`make check` 的离线部分确认每个 plain maintained 文件都在某个 program 中，另有 36 个 runtime-typed 文件需要真实 DSH install 与精确 Client types，只有 `typecheck-strict`（`--strict --host-install DIR --client-types DIR`）才会编译它们。所以“离线 `check` 绿”**不等于**“全部类型已编译”，后者要求 `typecheck-strict`。
 - **跨容器 source 门需要容器运行时**：`source-acceptance-sidecar-check` 在 runner 环境里真实执行过（自起容器 → 跨容器读取 → 停容器）；在缺少 podman/docker 的环境里它会 exit 2 并说明未运行，而不是跳过。
 - **CI 从未在 GitHub 上跑过**：工作流文件不是通过的 run。
