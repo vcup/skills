@@ -131,7 +131,11 @@ export function SubjectControl({ name, value, onChange, t, owner, aria }: {
         {sessions.map(candidate => <option key={candidate.sessionId} value={`session:${candidate.sessionId}`}>{display(candidate)}</option>)}
       </Select>
       <input type="hidden" name={name} value={value ?? ""} />
-      <span className="ens-field__help">{sessions.length === 0 ? (selection.reason ?? t("subjectEmptyFallback")) : t("subjectScopeHint")}</span>
+      {/* When candidates exist, the `Field` wrapper owns the help (`subjectScopeHint`), so the
+          control must not repeat it. Only the genuinely-different empty case adds its own line. */}
+      {sessions.length === 0 && (
+        <span className="ens-field__help">{selection.reason ?? t("subjectEmptyFallback")}</span>
+      )}
     </div>
   );
 }
