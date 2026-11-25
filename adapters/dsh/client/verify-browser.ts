@@ -98,7 +98,7 @@ ctx.slots.installScope('session',{
 const changes=new Set();let connected=true;let generation=1;
 ctx.reflect.provide('connection',{state:{getSnapshot:()=>connected?'connected':'disconnected',subscribe:f=>{changes.add(f);return()=>changes.delete(f)}},generation:{getSnapshot:()=>connected?{id:generation}:undefined,subscribe:f=>{changes.add(f);return()=>changes.delete(f)}}});
 ctx.reflect.provide('layout',{selectPanel(){}});
-let epoch=1;let denied=false;let revision='a'.repeat(40);const watchers=new Set();const requests=[];
+let epoch=1;let denied=false;let revision='a'.repeat(40);const watchers=new Set();const requests=[];let catalogueMode='bound';let servedProject='project-a';
 const owner={kind:'owner',ownerId:'fixture-owner',hostAuthorityId:'fixture-host-authority'};
 const result=value=>({ok:true,value});const refusal=()=>({ok:false,error:{status:'refused',code:'not_authorized',message:'Access denied',retryable:false}});
 // The binding descriptor is a real wire field now ('ProjectBindingDescriptor' in
@@ -107,10 +107,19 @@ const result=value=>({ok:true,value});const refusal=()=>({ok:false,error:{status
 // workspace it names is the one the fixture session is accounted to, which is what makes the
 // derived-project path reachable at all. A second catalogue row names a *different* workspace, so
 // a passing run also proves the join is by workspace ref and not "the first project".
-const project=()=>({project_id:'project-a',title:'Cache consistency',read_revision:revision,authorization_epoch:epoch,capabilities:['pause','resume','grant','revoke','takeover','assign_reviewer','bind','backup'],binding_id:'binding-alpha',binding:{native_workspace_ref:'workspace-alpha',canonical_address:'/tmp/alpha',active:true}});
-const otherProject={project_id:'project-b',title:'Other archive',read_revision:revision,authorization_epoch:1,capabilities:['read'],binding_id:'binding-beta',binding:{native_workspace_ref:'workspace-other',canonical_address:'/tmp/other',active:true}};
-const page=(items=[],extra={})=>result({project_id:'project-a',read_revision:revision,authorization_epoch:epoch,items,completeness:'complete',...extra});
-const remote={projects:async()=>denied?refusal():result({capabilities:["initialize"],root_handles:["default"],source_handles:[],destination_handles:[],projects:[project(),otherProject],current_owner:owner}),query:async request=>{requests.push(request);if(denied)return refusal();if(request.kind==='artifact'||request.kind==='object')return page([{media_type:'text/markdown',text:'# Evidence\\n<img src="https://invalid.example/tracker" onerror="window.PWNED=1">\\n<script>window.PWNED=1</script>',digest:'b'.repeat(64),bytes:128,offset:0}]);if(request.kind==='checkpoint')return page([],{content:{goal:'Verify cache invalidation',coverage:['Concurrency'],next:{action:'Run independent regression',intended_result:'Observed check'}}});if(request.kind==='lessons')return page([{id:'lesson-1',kind:'lesson',body:{title:'Await actual completion',limitations:'Does not apply to synchronous tools'},applicability:'unknown',status:'proposed'}]);return page([{id:request.object_kind==='artifact'?'artifact-1':'invocation-1',kind:request.object_kind??'publication',object_revision:1,body:{title:request.object_kind==='artifact'?'Original failure log':'Cache invalidation',summary:'Keep accepted work and observed evidence separate',status:'active'}}]);},environment:async request=>{requests.push(request);if(request.action==="environment_preview")return result({desired_revision:"d".repeat(40),targets:[{target_id:"settings",expected_native_revision:1,before:{roles:[]},desired:{roles:[]},changed:false}]});if(request.action!=="environment_read")return result({status:"committed",committed_revision:"e".repeat(40)});return result({read_revision:"e".repeat(40),desired_revision:"d".repeat(40),preferences:{roles:[]},applications:[],native_targets:["settings"]})},approve:async()=>result({approval_id:"approval"}),destinations:async()=>result([{key:"fixture-replica",identity:"fixture-remote"}]),choose:async()=>result({handle:"chosen",kind:"root",world:"host",expires_at:1000}),manage:async request=>{requests.push(request);return denied?refusal():result({status:'committed',operation_id:request.operation_id,committed_revision:revision})},watch:request=>{let next,ended=false,first=true;const listener=()=>{if(next){const resolve=next;next=undefined;resolve({done:false,value:denied?refusal():result(project())})}};watchers.add(listener);return{dispose(){ended=true;watchers.delete(listener);next?.({done:true});},[Symbol.asyncIterator](){return {next(){if(ended)return Promise.resolve({done:true});if(first){first=false;return Promise.resolve({done:false,value:result(project())})}return new Promise(r=>{next=r})}}}}}};
+const project=()=>({project_id:'project-a',title:'Cache consistency',read_revision:revision,authorization_epoch:epoch,capabilities:['pause','resume','grant','revoke','takeover','assign_reviewer','bind','backup'],binding_id:'binding-alpha',binding:{native_workspace_ref:'workspace-alpha',canonical_address:'/tmp/alpha',active:true},binding_state:'active'});
+const otherProject={project_id:'project-b',title:'Other archive',read_revision:revision,authorization_epoch:1,capabilities:['read'],binding_id:'binding-beta',binding:{native_workspace_ref:'workspace-other',canonical_address:'/tmp/other',active:true},binding_state:'active'};
+const unboundRow=()=>({project_id:'project-a',title:'Cache consistency',read_revision:revision,authorization_epoch:epoch,capabilities:['pause','resume','grant','revoke','takeover','assign_reviewer','bind','backup'],binding:null,binding_state:'none'});
+const severalRow=()=>({project_id:'project-a',title:'Cache consistency',read_revision:revision,authorization_epoch:epoch,capabilities:['pause','resume','grant','revoke','takeover','assign_reviewer','bind','backup'],binding:null,binding_state:'multiple'});
+const rivalProject=()=>({project_id:'project-c',title:'Rival archive',read_revision:revision,authorization_epoch:1,capabilities:['read'],binding_id:'binding-gamma',binding:{native_workspace_ref:'workspace-alpha',canonical_address:'/tmp/alpha',active:true},binding_state:'active'});
+const catalogueRows=()=>{
+  if(catalogueMode==='none')return [unboundRow(),otherProject];
+  if(catalogueMode==='multiple')return [severalRow(),otherProject];
+  if(catalogueMode==='ambiguous')return [project(),rivalProject(),otherProject];
+  return [project(),otherProject];
+};
+const page=(items=[],extra={})=>result({project_id:servedProject,read_revision:revision,authorization_epoch:epoch,items,completeness:'complete',...extra});
+const remote={projects:async()=>denied?refusal():result({capabilities:["initialize"],root_handles:["default"],source_handles:[],destination_handles:[],projects:catalogueRows(),current_owner:owner}),query:async request=>{requests.push(request);if(denied)return refusal();if(request.kind==='artifact'||request.kind==='object')return page([{media_type:'text/markdown',text:'# Evidence\\n<img src="https://invalid.example/tracker" onerror="window.PWNED=1">\\n<script>window.PWNED=1</script>',digest:'b'.repeat(64),bytes:128,offset:0}]);if(request.kind==='checkpoint')return page([],{content:{goal:'Verify cache invalidation',coverage:['Concurrency'],next:{action:'Run independent regression',intended_result:'Observed check'}}});if(request.kind==='lessons')return page([{id:'lesson-1',kind:'lesson',body:{title:'Await actual completion',limitations:'Does not apply to synchronous tools'},applicability:'unknown',status:'proposed'}]);return page([{id:request.object_kind==='artifact'?'artifact-1':'invocation-1',kind:request.object_kind??'publication',object_revision:1,body:{title:request.object_kind==='artifact'?'Original failure log':'Cache invalidation',summary:'Keep accepted work and observed evidence separate',status:'active'}}]);},environment:async request=>{requests.push(request);if(request.action==="environment_preview")return result({desired_revision:"d".repeat(40),targets:[{target_id:"settings",expected_native_revision:1,before:{roles:[]},desired:{roles:[]},changed:false}]});if(request.action!=="environment_read")return result({status:"committed",committed_revision:"e".repeat(40)});return result({read_revision:"e".repeat(40),desired_revision:"d".repeat(40),preferences:{roles:[]},applications:[],native_targets:["settings"]})},approve:async()=>result({approval_id:"approval"}),destinations:async()=>result([{key:"fixture-replica",identity:"fixture-remote"}]),choose:async()=>result({handle:"chosen",kind:"root",world:"host",expires_at:1000}),manage:async request=>{requests.push(request);return denied?refusal():result({status:'committed',operation_id:request.operation_id,committed_revision:revision})},watch:request=>{let next,ended=false,first=true;const served=()=>{const id=request.project_id??servedProject;const rival=id==='project-c';return {project_id:id,title:rival?'Rival archive':'Cache consistency',read_revision:revision,authorization_epoch:epoch,capabilities:rival?['read']:['pause','resume','grant','revoke','takeover','assign_reviewer','bind','backup'],binding_id:rival?'binding-gamma':'binding-alpha',binding:{native_workspace_ref:'workspace-alpha',canonical_address:'/tmp/alpha',active:true},binding_state:'active'}};const listener=()=>{if(next){const resolve=next;next=undefined;resolve({done:false,value:denied?refusal():result(served())})}};watchers.add(listener);return{dispose(){ended=true;watchers.delete(listener);next?.({done:true});},[Symbol.asyncIterator](){return {next(){if(ended)return Promise.resolve({done:true});if(first){first=false;return Promise.resolve({done:false,value:result(served())})}return new Promise(r=>{next=r})}}}}}};
 let mounted=false;
 // The product injects 'remote.ensembleArchive' and reads it as ctx.remote.ensembleArchive.
 // The shipped gateway supplies exactly that shape: each Remote namespace is a Cordis Service
@@ -194,7 +203,7 @@ ctx.slots.register({name:'root',children:{'conversation.view':{kind:'list',scope
 // order. The product registers itself in 'apply' below.
 ctx.slots.register({name:'conversation.view',id:'chat',order:0,label:()=>'Chat'},()=>null);
 const dispose=await plugin.apply(ctx);const unmount=ctx.uiRenderer.mount(document.getElementById('root'));
-window.fixture={requests,probe:()=>({remoteService:(()=>{try{return ctx.get('remote.ensembleArchive')!==undefined}catch{return 'inject-refused'}})(),mounted,viewEntries:ctx.slots.entries('conversation.view').filter(entry=>entry.options.id==='ensemble').length,viewOrders:ctx.slots.entries('conversation.view').map(entry=>[entry.options.id,entry.options.order??null]),rootEntries:ctx.slots.entries('root').length}),revoke(){epoch++;denied=true;for(const notify of watchers)notify()},disconnect(){connected=false;for(const fn of changes)fn()},async reset(){denied=false;connected=true;generation++;for(const fn of changes)fn()},selectView(id){activeView=id;notifyView()},useSession(id){setSession(id)},get view(){return activeView},async dispose(){await dispose();unmount();return{mounted,watchers:watchers.size,entries:ctx.slots.entries('conversation.view').filter(entry=>entry.options.id==='ensemble').length,standIns:ctx.slots.entries('conversation.view').filter(entry=>entry.options.id!=='ensemble').length}},ready:true};
+window.fixture={requests,probe:()=>({remoteService:(()=>{try{return ctx.get('remote.ensembleArchive')!==undefined}catch{return 'inject-refused'}})(),mounted,viewEntries:ctx.slots.entries('conversation.view').filter(entry=>entry.options.id==='ensemble').length,viewOrders:ctx.slots.entries('conversation.view').map(entry=>[entry.options.id,entry.options.order??null]),rootEntries:ctx.slots.entries('root').length}),revoke(){epoch++;denied=true;for(const notify of watchers)notify()},disconnect(){connected=false;for(const fn of changes)fn()},async reset(){denied=false;connected=true;generation++;for(const fn of changes)fn()},selectView(id){activeView=id;notifyView()},setCatalogue(mode){catalogueMode=mode},setServed(id){servedProject=id},useSession(id){setSession(id)},get view(){return activeView},async dispose(){await dispose();unmount();return{mounted,watchers:watchers.size,entries:ctx.slots.entries('conversation.view').filter(entry=>entry.options.id==='ensemble').length,standIns:ctx.slots.entries('conversation.view').filter(entry=>entry.options.id!=='ensemble').length}},ready:true};
 `);
 const root = resolve(import.meta.dir, "../../..");
 const aliases: Record<string, string> = {
@@ -289,6 +298,91 @@ try {
   if (profileSelected !== "project-a") throw new Error(`the pane did not select the session's derived project (data-selected=${JSON.stringify(profileSelected)})`);
   checks.push("official ClientModuleSystem + published SlotRegistry renderer materialized and rendered the product's conversation-view entry");
   checks.push("the pane derives its project from the session's workspace binding and selects exactly that project");
+
+  let step = "start";
+  const waitStep = async (name: string, expression: string, timeout = 20_000): Promise<void> => {
+    step = name;
+    try {
+      await page.waitForFunction(expression, { timeout });
+    } catch (error) {
+      const seen = await page.evaluate(() => {
+        const pane = document.querySelector(".ensemble-workspace");
+        return {
+          profile: pane?.getAttribute("data-profile"), reason: pane?.getAttribute("data-reason"),
+          project: pane?.getAttribute("data-project"), source: pane?.getAttribute("data-profile-source"),
+          selected: pane?.getAttribute("data-selected"), status: pane?.getAttribute("data-status"),
+          text: (pane?.textContent ?? "").slice(0, 240),
+        };
+      }).catch(() => "page gone");
+      throw new Error(`step '${name}' timed out (${String(error)}); pane state: ${JSON.stringify(seen)}`);
+    }
+  };
+  const profileNow = async (): Promise<string | undefined> => page.evaluate(() =>
+    document.querySelector(".ensemble-workspace")?.getAttribute("data-profile") ?? undefined);
+  const setCatalogue = async (mode: string): Promise<void> => {
+    await page.evaluate((next: string) => {
+      (window as unknown as { fixture: { setCatalogue: (mode: string) => void } }).fixture.setCatalogue(next);
+      window.dispatchEvent(new Event("focus"));
+    }, mode);
+  };
+
+  // (1) binding:null + binding_state:'none' — the Host SAYS there is no single binding, so the
+  // pane shows the owner bootstrap path. A "cannot say" profile here would be the old defect.
+  await setCatalogue("none");
+  await waitStep("derive-unbound", "document.querySelector('.ensemble-workspace')?.getAttribute('data-profile') === 'unbound'");
+  if (await profileNow() !== "unbound") throw new Error(`binding:null/none must derive 'unbound', saw ${await profileNow()}`);
+  const unboundCopy = await page.evaluate(() => (document.querySelector(".ensemble-workspace")?.textContent ?? ""));
+  if (!unboundCopy.includes("Bind this session's project") || !unboundCopy.includes("One archive project per workspace")) {
+    throw new Error(`the unbound state must render the owner bootstrap; saw ${JSON.stringify(unboundCopy.slice(0, 240))}`);
+  }
+  checks.push("a project that states 'no single active binding' renders the unbound owner state, not 'this Host cannot say'");
+
+  // (2) binding_state:'multiple' on a row that could name this workspace — the Client may not
+  // confidently attribute a DIFFERENT project, so the answer is a refusal, not a guess.
+  await setCatalogue("multiple");
+  await waitStep("derive-unsupported", "document.querySelector('.ensemble-workspace')?.getAttribute('data-profile') === 'unsupported'");
+  const reason = await page.evaluate(() => document.querySelector(".ensemble-workspace")?.getAttribute("data-reason") ?? "");
+  if (reason !== "unattributable-candidate") throw new Error(`'multiple' must refuse with unattributable-candidate, saw ${JSON.stringify(reason)}`);
+  const stillBound = await page.evaluate(() => document.querySelector(".ensemble-workspace")?.getAttribute("data-project") ?? "");
+  if (stillBound !== "") throw new Error(`an unattributable catalogue must not name a project, saw ${JSON.stringify(stillBound)}`);
+  checks.push("a project whose binding is 'several' refuses attribution instead of naming a different project");
+
+  // (3) Two projects on one workspace — the legitimate picker. Choosing must move the profile to
+  // 'bound' AND render the ledger body, not just flip an attribute.
+  await setCatalogue("ambiguous");
+  await waitStep("derive-ambiguous", "document.querySelector('.ensemble-workspace')?.getAttribute('data-profile') === 'ambiguous'");
+  const choices = await page.evaluate(() => [...document.querySelectorAll(".ensemble-workspace input[name=ensemble-ambiguous-project]")].map(input => (input as HTMLInputElement).value));
+  if (choices.length < 2) throw new Error(`the ambiguous picker must offer both candidates, saw ${JSON.stringify(choices)}`);
+  const target = choices.includes("project-c") ? "project-c" : choices[0]!;
+  // Serve the chosen project BEFORE the radio is clicked: the radio's own onChange already calls
+  // choose -> controller.select, which issues a read; serving the old project first makes the
+  // controller reject that answer as a snapshot mismatch (denied). This is the fixture defect
+  // that previously looked exactly like a product defect.
+  await page.evaluate((id: string) => {
+    (window as unknown as { fixture: { setServed: (id: string) => void } }).fixture.setServed(id);
+  }, target);
+  // Real pointer click on the radio: its onChange already records the answer via `choose`,
+  // which both sets `chosen` (derivation → bound) and calls `controller.select(id)`. The
+  // `Use this project` button is the same action, so it unmounts with the picker — driving the
+  // radio IS the user's choice, and the button is not a second required step.
+  const radioHandle = await page.evaluateHandle((id: string) => {
+    const radio = [...document.querySelectorAll<HTMLInputElement>(".ensemble-workspace input[name=ensemble-ambiguous-project]")].find(input => input.value === id);
+    if (radio === undefined) throw new Error(`no radio for ${id}`);
+    return radio;
+  }, target);
+  await (radioHandle.asElement() as ElementHandle<Element>).click();
+  await radioHandle.dispose();
+  await waitStep("derive-bound-after-choose", "document.querySelector('.ensemble-workspace')?.getAttribute('data-profile') === 'bound'");
+  const chosen = await page.evaluate(() => document.querySelector(".ensemble-workspace")?.getAttribute("data-selected") ?? "");
+  if (chosen !== target) throw new Error(`choosing ${target} must select it, saw ${JSON.stringify(chosen)}`);
+  // The ledger body is the proof the pick was not cosmetic: a bound pane renders its segment view.
+  await page.waitForFunction("document.querySelector('.ensemble-workspace .ens-shell-placeholder') === null", { timeout: 20_000 });
+  checks.push("the ambiguous picker resolves: choosing a candidate yields 'bound', selects it, and renders the ledger body");
+
+  // Back to the single-binding catalogue: everything after this point asserts the normal pane.
+  await setCatalogue("bound");
+  await waitStep("derive-bound", "document.querySelector('.ensemble-workspace')?.getAttribute('data-profile') === 'bound'");
+
   // A real pointer click at the control's own coordinates, not a programmatic `element.click()`:
   // the latter fires a synthetic event that succeeds even when the control is covered, disabled
   // by CSS or scrolled out of the hit area, so it cannot establish that a user could reach it.
@@ -407,8 +501,6 @@ try {
   if (!decision.verdict || !decision.statement) throw new Error(`the decision form must be present and inert: ${JSON.stringify(decision)}`);
   checks.push("the decision block is present, inert, and states that a model tool writes decisions");
 
-  checks.push("environment preference pipeline NOT RUN: the environment section has not yet been migrated into the owner surface");
-
   // ---- Owner surface: the frozen anchors, driven end to end -----------------------------------
   await page.evaluate(() => {
     const open = [...document.querySelectorAll<HTMLElement>(".ensemble-workspace header button")]
@@ -417,6 +509,39 @@ try {
     open.click();
   });
   await page.waitForFunction("document.querySelector('.ensemble-workspace [role=dialog] select[name=\"action\"]') !== null");
+  // ---- Environment preference ledger: its own two-step copy, its own wire shape ----------------
+  // The section lives at the top of the bound owner sheet. Drive it with real pointer clicks:
+  // Read -> select the one native target -> Preview native targets -> Review environment change ->
+  // Submit reviewed environment change. The order matters: the preview button is what issues
+  // `environment_preview`, and only after it does "Review environment change" exist.
+  await clickText("Read environment preferences");
+  await page.waitForFunction("window.fixture.requests.some(request => request.action === 'environment_read')", { timeout: 20_000 });
+  await page.waitForFunction("document.querySelector('.ensemble-workspace [role=dialog] input[name=environment_targets]') !== null", { timeout: 20_000 });
+  const envTargetHandle = await page.evaluateHandle(() => {
+    const target = document.querySelector<HTMLInputElement>('.ensemble-workspace [role=dialog] input[name=environment_targets]');
+    if (target === null) throw new Error("no environment target checkbox");
+    return target;
+  });
+  await (envTargetHandle.asElement() as ElementHandle<Element>).click();
+  await envTargetHandle.dispose();
+  await clickText("Preview native targets");
+  await page.waitForFunction("window.fixture.requests.some(request => request.action === 'environment_preview')", { timeout: 20_000 });
+  await clickText("Review environment change");
+  await page.waitForFunction("document.body.innerText.includes('Submit reviewed environment change')", { timeout: 20_000 });
+  await clickText("Submit reviewed environment change");
+  await page.waitForFunction("window.fixture.requests.some(request => request.action === 'environment_apply')", { timeout: 20_000 });
+  const envApply = await page.evaluate("window.fixture.requests.find(request => request.action === 'environment_apply')") as {
+    expected_revision?: string;
+    project_id?: string;
+    desired_revision?: string;
+    targets?: readonly { expected_native_revision?: number; target_id?: string }[];
+  };
+  if (envApply.expected_revision !== 'e'.repeat(40)) throw new Error(`the environment apply must carry the ledger revision, saw ${JSON.stringify(envApply.expected_revision)}`);
+  if (envApply.project_id !== undefined) throw new Error("the environment apply must not carry a project_id");
+  if (envApply.targets?.[0]?.expected_native_revision !== 1) throw new Error(`the environment apply must pin the exact native revision, saw ${JSON.stringify(envApply.targets)}`);
+  const envCopy = await page.evaluate(() => [...document.querySelectorAll('.ensemble-workspace [role=dialog] .ens-env button')].map(button => (button.textContent ?? "").trim()));
+  if (envCopy.includes("Review changes")) throw new Error(`the environment ledger reused the project form's copy: ${JSON.stringify(envCopy)}`);
+  checks.push("environment preferences read, previewed, reviewed and applied with their own ledger revision and exact native target revision");
   await page.select('.ensemble-workspace [role=dialog] select[name="action"]', "pause");
   await page.waitForFunction("document.querySelector('.ensemble-workspace [role=dialog] input[name=\"reason\"]') !== null");
   await page.type('.ensemble-workspace [role=dialog] input[name="reason"]', "Backup window");
@@ -447,7 +572,7 @@ try {
   if (JSON.stringify(disposal) !== JSON.stringify({ mounted: false, watchers: 0, entries: 0, standIns: 1 })) throw new Error(`Unload leak: ${JSON.stringify(disposal)}`);
   checks.push("unload removes the ensemble conversation.view entry while the stand-in tab survives, plus the Remote mount and stream subscriptions");
   if (errors.length) throw new Error(errors.join("\n"));
-  const result = { status: "passed", renderer_version: JSON.parse(await readFile(join(modules, "dsh-client-ui-renderer/package.json"), "utf8")).version, slots_version: JSON.parse(await readFile(join(slots, "package.json"), "utf8")).version, browser: await browser.version(), runtime, package: { path: packageFile, name: manifest.name, version: manifest.version, sha256: packageDigest }, checks, errors, limitation: "Real browser and official renderer/module system; deterministic Remote and two fixture sessions. The pane under test is one `conversation.view` entry with id 'ensemble' at order 50, after the fixture's stand-in `chat` at order 0 — a stand-in because the real strip, its pin store and its More menu belong to dsh-client-ui-conversation, which cannot be loaded here (its require list names packages this install does not contain). The fixture therefore declares its own strip, so this proves the plugin's contribution and the pane's behaviour, not the Host chrome. Authenticated Host integration, the real session list, locale switching and pinning are verify-auth.ts; the environment preference pipeline is not yet migrated and is reported as NOT RUN." };
+  const result = { status: "passed", renderer_version: JSON.parse(await readFile(join(modules, "dsh-client-ui-renderer/package.json"), "utf8")).version, slots_version: JSON.parse(await readFile(join(slots, "package.json"), "utf8")).version, browser: await browser.version(), runtime, package: { path: packageFile, name: manifest.name, version: manifest.version, sha256: packageDigest }, checks, errors, limitation: "Real browser and official renderer/module system; deterministic Remote and two fixture sessions. The pane under test is one `conversation.view` entry with id 'ensemble' at order 50, after the fixture's stand-in `chat` at order 0 — a stand-in because the real strip, its pin store and its More menu belong to dsh-client-ui-conversation, which cannot be loaded here (its require list names packages this install does not contain). The fixture therefore declares its own strip, so this proves the plugin's contribution and the pane's behaviour, not the Host chrome. Authenticated Host integration, the real session list, locale switching and pinning are verify-auth.ts; the environment preference ledger is exercised through the fixture's deterministic Remote, not a live Host." };
   await Bun.write(join(output, "result.json"), JSON.stringify(result, null, 2) + "\n"); console.log(JSON.stringify(result, null, 2));
 } catch (error) { await Bun.write(join(output, "result.json"), JSON.stringify({ status: "failed", package: packageFile, sha256: packageDigest, errors, failure: String(error) }, null, 2)); console.error("Browser errors:", errors); throw error; }
 finally { await browser.close(); await server.stop(true); }
